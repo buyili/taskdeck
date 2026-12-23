@@ -9,7 +9,10 @@ mod model;
 mod runner;
 mod store;
 
-use cpui::{Appearance, Options};
+use cpui::{Appearance, Bitmap, Options};
+
+/// 窗口图标：与 exe 资源用的是同一套产物，见 `scripts/make-icon.ps1`。
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> Result<(), cpui::Error> {
     let saved = store::load();
@@ -19,11 +22,14 @@ fn main() -> Result<(), cpui::Error> {
         None => Appearance::System,
     };
 
-    let options = Options::new("TaskDeck — 任务台")
+    let mut options = Options::new("TaskDeck — 任务台")
         .size(1100, 720)
         .min_size(880, 560)
         .centered()
         .appearance(appearance);
+    if let Ok(icon) = Bitmap::from_png(ICON_PNG) {
+        options = options.icon(icon);
+    }
 
     cpui::run(options, app::TaskDeck::new(saved))
 }

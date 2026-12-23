@@ -15,12 +15,22 @@ Android / Flutter 工程的构建操作台。添加工程目录后自动识别�
 ```
 TaskDeck/
 ├── Cargo.toml
+├── build.rs               把 app.ico 嵌进 exe 资源，并写版本信息
+├── assets/
+│   ├── icon-source.png    图标源图（透明底，1536×1536）
+│   ├── icon.png           512×512，窗口图标
+│   └── app.ico            16/24/32/48/64/128/256，exe 与安装包图标
 ├── docs/
 │   ├── spec.md            功能规格说明书
 │   ├── ui-wireframe.md    界面线框图
 │   └── state-machine.md   页面状态机
+├── packaging/windows/
+│   └── installer.nsi      NSIS 安装包脚本
+├── scripts/
+│   ├── make-icon.ps1      源图 → icon.png + app.ico
+│   └── pack.ps1           构建 + 绿色 zip + setup.exe + sha256
 └── src/
-    ├── main.rs      程序入口、窗口参数
+    ├── main.rs      程序入口、窗口参数与窗口图标
     ├── app.rs       三栏布局、状态与交互
     ├── model.rs     工程、模块、动作与命令模板
     ├── detector.rs  工程识别（特征文件 + 模块扫描）
@@ -42,6 +52,32 @@ cargo build --release
 # 产物：target\release\taskdeck.exe
 ```
 
+## 打包
+
+```powershell
+# 一条命令出两个产物：绿色 zip + NSIS 安装包，都在 dist\ 下
+pwsh -File scripts\pack.ps1
+
+# 只出绿色版（没装 NSIS 时）
+pwsh -File scripts\pack.ps1 -SkipInstaller
+
+# 已经编译好了，只重新打包
+pwsh -File scripts\pack.ps1 -SkipBuild
+```
+
+产物（`<版本>` 取自 `Cargo.toml`）：
+
+| 文件 | 说明 |
+| --- | --- |
+| `TaskDeck-<版本>-x64.zip` | 绿色版，解压即用（taskdeck.exe / app.ico / README.md） |
+| `TaskDeck-<版本>-x64-setup.exe` | NSIS 安装包，装到 `%ProgramFiles%\TaskDeck`，含开始菜单与可选桌面快捷方式 |
+| `*.sha256` | 每个产物的 SHA-256 校验值 |
+
+图标：换掉 `assets/icon-source.png` 后跑 `pwsh -File scripts\make-icon.ps1`，再重新构建即可（`build.rs` 负责把 `app.ico` 嵌进 exe，`src/main.rs` 用 `icon.png` 当窗口图标）。
+
+安装包静默安装：`TaskDeck-<版本>-x64-setup.exe /S /D=C:\path`；静默卸载：`uninstall.exe /S`。
+卸载不会删除 `%APPDATA%\TaskDeck\config.json`（工程列表属于用户数据）。
+
 ## 已实现
 
 - 工程管理：添加（文件夹选择器）、移除、刷新识别、搜索过滤
@@ -54,6 +90,7 @@ cargo build --release
 - 中止：`taskkill /T /F` 结束整棵进程树
 - 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题
 - 快捷键：Ctrl+O 添加工程，F5 重新识别，Ctrl+L 清空输出
+- 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
 
 ## 待办
 
@@ -61,5 +98,4 @@ cargo build --release
 - 自定义命令面板与任务历史
 - 环境路径手动指定（设置页）
 - 产物路径解析与「打开所在文件夹」
-- 打包脚本（NSIS / 绿色包）与图标
 - 任务日志落盘与导出
