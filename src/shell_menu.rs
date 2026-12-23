@@ -1,17 +1,18 @@
 //! Windows 资源管理器右键菜单「用 TaskDeck 打开」。
 //!
-//! 菜单项注册在 HKCU 下，不需要管理员权限：
+//! 菜单项注册在 HKCU 下，不需要管理员权限，写两处：
 //!
 //! | 右键位置 | 注册表位置 | 传进来的路径 |
 //! | --- | --- | --- |
 //! | 任意文件 | `HKCU\Software\Classes\*\shell\<key>` | `%1` |
+//! | 文件夹 | `HKCU\Software\Classes\Directory\shell\<key>` | `%1` |
 //!
-//! `command` 里留 `%1`，Shell 把被右键的文件路径替换进去；程序拿这个路径找工程目录——
+//! `command` 里留 `%1`，Shell 把被右键的路径替换进去；程序拿这个路径找工程目录——
 //! 本身是目录就用它，是文件就从它所在目录往上找最近的可识别工程根（右键 `src\main.rs`
 //! 也能落到 `Cargo.toml` 那一层）。
 //!
-//! 0.3.14 曾写在 `Directory` / `Directory\Background` 两处，安装和卸载时会顺手删掉那两处
-//! 旧项，免得机器上留两份菜单。
+//! 0.3.14 曾在 `Directory\Background`（文件夹空白处）写过一处，0.3.16 起不再写，
+//! 安装和卸载时会顺手删掉那个旧键。
 //!
 //! Debug 与 Release 用不同的 key，能共存、互不覆盖：
 //!
@@ -25,12 +26,10 @@
 
 use std::process::{Command, Stdio};
 
-/// 右键对象：所有文件类型。
-const SCOPE: &str = "*";
-/// 传给程序的占位符：被右键的路径。
-const PLACEHOLDER: &str = "%1";
-/// 0.3.14 用过、之后不再写的两处旧位置。
-const LEGACY_SCOPES: [&str; 2] = ["Directory", "Directory\\Background"];
+/// 右键对象与它传给程序的占位符：`*` 管文件，`Directory` 管文件夹。
+const SCOPES: [(&str, &str); 2] = [("*", "%1"), ("Directory", "%1")];
+/// 0.3.14 用过、之后不再写的旧位置（文件夹空白处）。
+const LEGACY_SCOPES: [&str; 1] = ["Directory\\Background"];
 
 /// 当前构建模式对应的 key 与文案。
 pub struct Menu {
@@ -57,9 +56,9 @@ pub const fn current() -> Menu {
 }
 
 impl Menu {
-    /// 菜单项的注册表路径（`*\shell`，所有文件类型），带 `HKEY_CURRENT_USER\` 前缀。
+    /// 主菜单项（右键文件那一处）的注册表路径，带 `HKEY_CURRENT_USER\` 前缀。
     pub fn reg_path(&self) -> String {
-        self.path_for(SCOPE)
+        self.path_for(SCOPES[0].0)
     }
 
     fn path_for(&self, scope: &str) -> String {
@@ -69,12 +68,15 @@ impl Menu {
         )
     }
 
-    /// 要写的菜单项：注册表路径 + 传给程序的占位符。
+    /// 要写的每一处菜单项：注册表路径 + 传给程序的占位符。
     pub fn scopes(&self) -> Vec<(String, &'static str)> {
-        vec![(self.reg_path(), PLACEHOLDER)]
+        SCOPES
+            .iter()
+            .map(|(scope, arg)| (self.path_for(scope), *arg))
+            .collect()
     }
 
-    /// 0.3.14 写在 `Directory` 下的旧项，安装 / 卸载时清掉。
+    /// 0.3.14 写在 `Directory\Background` 的旧项，安装 / 卸载时清掉。
     fn legacy_paths(&self) -> Vec<String> {
         LEGACY_SCOPES
             .iter()
@@ -136,7 +138,7 @@ pub fn status() -> State {
 pub fn install() -> Result<(), String> {
     let menu = current();
     let exe = exe_path();
-    // 0.3.14 写在 Directory 下，先把那两处搬走，免得右键里出现两个 TaskDeck
+    // 0.3.14 写在 Directory\Background，先把那个旧键搬走，免得右键里出现两个 TaskDeck
     for legacy in menu.legacy_paths() {
         if exists(&legacy) {
             let _ = run_reg(&["delete", &legacy, "/f"]);
@@ -314,16 +316,18 @@ mod tests {
     }
 
     #[test]
-    fn one_scope_under_any_file() {
+    fn scopes_cover_files_and_folders() {
         let menu = current();
         let scopes = menu.scopes();
-        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes.len(), 2);
         assert_eq!(scopes[0].0, menu.reg_path());
-        assert_eq!(scopes[0].1, "%1");
-        // 0.3.14 的旧位置仍在清理名单里
-        assert_eq!(menu.legacy_paths().len(), 2);
-        assert!(menu.legacy_paths()[0].contains("\\Directory\\shell\\"));
-        assert!(menu.legacy_paths()[1].contains("\\Directory\\Background\\shell\\"));
+        assert!(scopes[0].0.contains("\\Classes\\*\\shell\\"));
+        assert!(scopes[1].0.contains("\\Classes\\Directory\\shell\\"));
+        assert!(scopes.iter().all(|(_, arg)| *arg == "%1"));
+        // 0.3.14 的「文件夹空白处」仍在清理名单里，且 Directory 不能再被当成旧项
+        let legacy = menu.legacy_paths();
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy[0].contains("\\Directory\\Background\\shell\\"));
     }
 
     #[test]
@@ -368,9 +372,12 @@ mod tests {
         assert!(state.installed());
         assert!(!state.stale(&exe_path()), "装好之后不该是过期状态");
         assert!(state.stale("C:\\nowhere\\other.exe"));
-        // command 落在 *\shell 下，且带 --add "%1"
-        let command = read_default(&format!("{}\\command", current().reg_path())).expect("command");
-        assert!(command.ends_with("--add \"%1\""));
+        // 文件、文件夹两处 command 都要落好，且带 --add "%1"
+        for (key, arg) in current().scopes() {
+            let command =
+                read_default(&format!("{key}\\command")).unwrap_or_else(|| panic!("缺 command：{key}"));
+            assert!(command.ends_with(&format!("--add \"{arg}\"")));
+        }
         // 顺手验证旧位置被清干净
         for legacy in current().legacy_paths() {
             assert!(!exists(&legacy), "旧项该被删掉：{legacy}");
