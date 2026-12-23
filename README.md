@@ -37,6 +37,8 @@ TaskDeck/
 │   ├── state-machine.md   页面状态机
 │   ├── preview.png        README 主界面截图
 │   └── preview-group.png  README 分组行截图
+├── .github/
+│   └── workflows/release.yml  打 tag 时构建并发布 Release
 ├── packaging/windows/
 │   └── installer.nsi      NSIS 安装包脚本
 ├── scripts/
@@ -147,6 +149,22 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 
 安装包静默安装：`TaskDeck-<版本>-x64-setup.exe /S /D=C:\path`；静默卸载：`uninstall.exe /S`。
 卸载不会删除 `%APPDATA%\TaskDeck\config.json`（工程列表属于用户数据）。
+
+## 发版
+
+`.github/workflows/release.yml` 在 `windows-latest` 上跑同一套 `pack.ps1`，产物直接挂到 Release：
+
+```powershell
+# 1. 先改 Cargo.toml 的 version，提交推送
+# 2. 打 tag 推上去，CI 自动构建并发布
+git tag v0.3.13
+git push origin v0.3.13
+```
+
+- tag 必须和 `Cargo.toml` 的版本一致，不一致时 workflow 会在第一步就失败，避免发出「版本号对不上」的包。
+- 发布前会核对产物大小和 `taskdeck.exe` 的 `FileVersion`，对不上直接停。
+- 资产名固定以 `-setup.exe` / `-x64.zip` 结尾，程序内的「检查更新」按这两个后缀挑包，改名会让更新失效。
+- Actions 页面手动触发（workflow_dispatch）只构建不上传 Release，产物留在那次运行的 Artifacts 里，适合试跑。
 
 ## 已实现
 

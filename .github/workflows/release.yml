@@ -1,0 +1,109 @@
+name: Release
+
+# 打 tag（v0.3.13 这种）就构建并发布 Release；
+# 手动触发只构建、把产物留在 Actions 里，不上传 Release——用来试跑 workflow。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验 tag 与 Cargo.toml 版本一致
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Cargo.toml 里没找到 version' }
+          $version = $Matches[1]
+          $tag = '${{ github.ref_name }}'.TrimStart('v')
+          if ($tag -ne $version) {
+            throw "tag ${{ github.ref_name }} 与 Cargo.toml 的 $version 不一致：先把 Cargo.toml 改成 $tag 再打 tag"
+          }
+          Write-Host "版本 $version 校验通过"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 安装 NSIS
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path $nsis)) { throw "NSIS 没装到 $nsis" }
+          & $nsis /VERSION
+
+      - name: 打包（zip + setup.exe）
+        shell: pwsh
+        run: |
+          # choco 装完 PATH 未必刷新，直接把路径交给 pack.ps1
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          pwsh -NoProfile -File scripts\pack.ps1 -Nsis $nsis
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Cargo.toml 里没找到 version' }
+          $version = $Matches[1]
+
+          $zip = "dist\TaskDeck-$version-x64.zip"
+          $setup = "dist\TaskDeck-$version-x64-setup.exe"
+          foreach ($file in @($zip, $setup)) {
+            if (-not (Test-Path $file)) { throw "缺产物：$file" }
+            $item = Get-Item $file
+            Write-Host ('{0,-40} {1,10:N0} B' -f $item.Name, $item.Length)
+            if ($item.Length -lt 1MB) { throw "产物太小，多半没打进去：$file" }
+          }
+
+          # 版本信息必须是同一个版本，否则更新判断会错
+          $exe = Get-Item "dist\TaskDeck-$version\taskdeck.exe"
+          if ($exe.VersionInfo.FileVersion -ne $version) {
+            throw "exe 的 FileVersion 是 $($exe.VersionInfo.FileVersion)，与 $version 不符"
+          }
+          Write-Host "产物校验通过（$version）"
+
+      - name: 留存产物（手动触发）
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskdeck-dist
+          if-no-files-found: error
+          path: |
+            dist/*-x64.zip
+            dist/*-setup.exe
+            dist/*.sha256
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: TaskDeck ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          # 不用 generate_release_notes：GitHub 不允许它和 body 同时给
+          body: |
+            安装版：下载 `TaskDeck-*-setup.exe`，装到 `%ProgramFiles%\TaskDeck`。
+            便携版：下载 `TaskDeck-*-x64.zip`，解压即用（程序内「检查更新」会按当前形态自己挑包）。
+
+            每个产物旁边有 `.sha256`，可用来核对下载是否完整。
+            本版变更见 tag `${{ github.ref_name }}` 对应的提交记录。
+          files: |
+            dist/*-x64.zip
+            dist/*-setup.exe
+            dist/*.sha256
