@@ -1,6 +1,6 @@
 //! 工程类型图标：内嵌 64×64 PNG，启动时解码一次。
 //!
-//! 四个类型图标各自一个品牌色，小到 16 逻辑像素（125% 缩放约 20 物理像素）
+//! 每个类型图标一个品牌色，小到 16 逻辑像素（125% 缩放约 20 物理像素）
 //! 仍能靠颜色和字形区分；分组行的两张文件夹图由 `scripts/make-folders.ps1` 生成，
 //! 合上 / 翘起盖子的轮廓差异在 18 逻辑像素下也看得出来。
 
@@ -8,11 +8,12 @@ use cpui::Bitmap;
 
 use crate::model::ProjectKind;
 
-/// 四类工程的图标 + 分组行的两种文件夹状态，解码失败的那张为 `None`，界面退回文字标签。
+/// 各类工程的图标 + 分组行的两种文件夹状态，解码失败的那张为 `None`，界面退回文字标签。
 pub struct KindIcons {
     android: Option<Bitmap>,
     flutter: Option<Bitmap>,
     dotnet: Option<Bitmap>,
+    rust: Option<Bitmap>,
     unknown: Option<Bitmap>,
     folder_closed: Option<Bitmap>,
     folder_open: Option<Bitmap>,
@@ -24,6 +25,7 @@ impl KindIcons {
             android: decode(include_bytes!("../assets/icons/android.png")),
             flutter: decode(include_bytes!("../assets/icons/flutter.png")),
             dotnet: decode(include_bytes!("../assets/icons/dotnet.png")),
+            rust: decode(include_bytes!("../assets/icons/rust.png")),
             unknown: decode(include_bytes!("../assets/icons/unknown.png")),
             folder_closed: decode(include_bytes!("../assets/icons/folder-closed.png")),
             folder_open: decode(include_bytes!("../assets/icons/folder-open.png")),
@@ -35,6 +37,7 @@ impl KindIcons {
             ProjectKind::Android => self.android.as_ref(),
             ProjectKind::Flutter => self.flutter.as_ref(),
             ProjectKind::DotNet => self.dotnet.as_ref(),
+            ProjectKind::Rust => self.rust.as_ref(),
             ProjectKind::Unknown => self.unknown.as_ref(),
         }
     }

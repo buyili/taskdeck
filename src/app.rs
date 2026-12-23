@@ -6,13 +6,14 @@ use std::process::Command;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, Shortcut, Style, Ui};
+use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, IconName, Shortcut, Style, Ui};
 
 use crate::detector;
 use crate::env::{self, EnvReport};
 use crate::icons::KindIcons;
 use crate::install;
 use crate::model::{self, Project, ProjectKind, TaskAction};
+use crate::picker::{self, Picker};
 use crate::runner::{self, RunEvent};
 use crate::store::{self, Saved, SavedProject};
 use crate::update::{self, Release};
@@ -81,6 +82,11 @@ pub struct TaskDeck {
     add_open: bool,
     add_path: String,
     add_name: String,
+    /// 自绘的目录选择器：「浏览…」打开它，确认后把路径填回 `add_path`。
+    picker: Option<Picker>,
+    picker_open: bool,
+    /// 常用工作区：最近选用过的目录，配置里带着走。
+    recent_dirs: Vec<PathBuf>,
     status_line: String,
     update: UpdateUi,
     update_rx: Option<Receiver<update::Event>>,
@@ -128,6 +134,9 @@ impl TaskDeck {
             add_open: false,
             add_path: String::new(),
             add_name: String::new(),
+            picker: None,
+            picker_open: false,
+            recent_dirs: saved.recent_dirs.iter().map(PathBuf::from).collect(),
             status_line: String::new(),
             update: UpdateUi::Idle,
             update_rx: None,
@@ -357,6 +366,11 @@ impl TaskDeck {
                 .dotnet_path
                 .as_ref()
                 .map(|path| path.display().to_string()),
+            recent_dirs: self
+                .recent_dirs
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect(),
         };
         store::save(&saved);
     }
@@ -969,7 +983,13 @@ impl TaskDeck {
                 }
 
                 if let Some(entry) = &project.entry {
-                    ui.text(format!("入口 {}", entry))
+                    // C# 的入口是 .csproj/.sln 文件名，Rust 的是可执行目标名
+                    let label = if project.kind == ProjectKind::Rust {
+                        format!("可执行目标 {entry}")
+                    } else {
+                        format!("入口 {entry}")
+                    };
+                    ui.text(label)
                         .text_sm()
                         .text_color(theme.muted_foreground);
                 }
@@ -1567,7 +1587,7 @@ impl TaskDeck {
                     ui.row().w_fill().gap(6).children(|ui| {
                         ui.text_input(&mut self.add_path).placeholder("D:\\path\\to\\project");
                         if ui.button("浏览…").small().clicked() {
-                            ui.show_file_dialog("pick", FileDialog::open_folder().title("选择工程目录"));
+                            self.open_picker();
                         }
                     });
                     ui.text("显示名（留空则取目录名）").text_sm();
@@ -1583,28 +1603,298 @@ impl TaskDeck {
                 });
             });
 
-            if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome("pick") {
-                if let Some(path) = paths.first() {
-                    self.add_path = path.display().to_string();
-                    if self.add_name.trim().is_empty() {
-                        self.add_name = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                    }
-                }
-            }
-
             if confirm {
                 let path = PathBuf::from(self.add_path.trim());
                 let name = self.add_name.trim().to_string();
                 self.add_path.clear();
                 self.add_name.clear();
                 ui.close_dialog("add");
+                self.close_picker(ui);
                 self.add_project(path, name);
             } else if cancel {
                 ui.close_dialog("add");
+                self.close_picker(ui);
             }
+        }
+
+        // 目录选择器压在「添加工程」上面，自己一层 dialog
+        if self.picker_open {
+            self.picker_open = false;
+            ui.open_dialog("picker");
+        }
+        self.picker_dialog(ui);
+    }
+
+    /// 打开自绘目录选择器：起点优先用输入框里已填的目录，其次最近用过的。
+    fn open_picker(&mut self) {
+        self.picker = Some(Picker::new(self.picker_start_dir()));
+        self.picker_open = true;
+    }
+
+    fn close_picker(&mut self, ui: &mut Ui<'_>) {
+        self.picker = None;
+        self.picker_open = false;
+        if ui.is_dialog_open("picker") {
+            ui.close_dialog("picker");
+        }
+    }
+
+    fn picker_start_dir(&self) -> PathBuf {
+        let typed = self.add_path.trim();
+        if !typed.is_empty() {
+            if let Some(dir) = nearest_existing_dir(Path::new(typed)) {
+                return dir;
+            }
+        }
+        if let Some(dir) = self.recent_dirs.iter().find(|dir| dir.is_dir()) {
+            return dir.clone();
+        }
+        if let Some(parent) = self
+            .projects
+            .iter()
+            .filter(|project| !project.implicit)
+            .find_map(|project| project.path.parent())
+            .filter(|parent| parent.is_dir())
+        {
+            return parent.to_path_buf();
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"))
+    }
+
+    /// 常用工作区：最近选用过的目录在前，其次现有工程所在的父目录，最多 6 个。
+    fn workspaces(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut push = |dir: &Path| {
+            if out.len() < 6 && dir.is_dir() && !out.iter().any(|kept| kept == dir) {
+                out.push(dir.to_path_buf());
+            }
+        };
+        for dir in &self.recent_dirs {
+            push(dir);
+        }
+        for project in self.projects.iter().filter(|project| !project.implicit) {
+            if let Some(parent) = project.path.parent() {
+                push(parent);
+            }
+        }
+        out
+    }
+
+    fn remember_dir(&mut self, dir: &Path) {
+        self.recent_dirs.retain(|kept| kept != dir);
+        self.recent_dirs.insert(0, dir.to_path_buf());
+        self.recent_dirs.truncate(8);
+        self.persist();
+    }
+
+    /// 目录选择器：顶部搜索 + 常用工作区，下面是当前目录的子目录。
+    fn picker_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("picker") {
+            self.picker = None;
+            return;
+        }
+        let Some(mut picker) = self.picker.take() else {
+            ui.close_dialog("picker");
+            return;
+        };
+
+        let theme = ui.theme();
+        let icon = self.icons.folder(true).cloned();
+        let roots = self.workspaces();
+        let mut open: Option<PathBuf> = None;
+        let mut select: Option<PathBuf> = None;
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut pin: Option<PathBuf> = None;
+        let mut unpin: Option<PathBuf> = None;
+
+        let _ = ui.dialog("picker").title("选择工程目录").children(|ui| {
+            // 弹窗内容宽度固定 512（cpui 的 DIALOG_WIDTH）减内边距，所以这里按 460 排
+            ui.column().w(460.0).gap(8).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let submit = ui
+                        .text_input(picker.query_mut())
+                        .placeholder("搜目录名，可带上级目录")
+                        .icon(IconName::Search)
+                        .clearable()
+                        .w(340.0)
+                        .submitted();
+                    if !picker.at_computer() && ui.button("上一级").small().clicked() {
+                        open = picker.up();
+                    }
+                    if submit {
+                        let entries = picker.rows(&roots).to_vec();
+                        if entries.len() == 1 {
+                            open = entries.first().cloned();
+                        }
+                    }
+                });
+
+                ui.row().w_fill().gap(6).items_start().children(|ui| {
+                    ui.text("常用工作区")
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        for root in &roots {
+                            let response = ui.button(picker::label_of(root)).small().response();
+                            if response.secondary_clicked() {
+                                unpin = Some(root.clone());
+                            } else if response.clicked() {
+                                open = Some(root.clone());
+                            }
+                        }
+                        if !picker.at_computer() && ui.button("固定当前").small().clicked() {
+                            pin = Some(picker.dir().to_path_buf());
+                        }
+                        ui.text("右键可移除")
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    });
+                });
+
+                ui.breadcrumb().children(|path| {
+                    // 停在「此电脑」时面包屑只有根这一级
+                    let crumb_dir = if picker.at_computer() {
+                        PathBuf::new()
+                    } else {
+                        picker.dir().to_path_buf()
+                    };
+                    let parts = picker::crumbs(&crumb_dir);
+                    let last = parts.len().saturating_sub(1);
+                    for (index, (label, target)) in parts.iter().enumerate() {
+                        if index == last {
+                            path.current(label.clone());
+                        } else if path.item(label.clone()).clicked() {
+                            open = Some(target.clone());
+                        }
+                    }
+                });
+
+                let searching = picker.searching();
+                let at_computer = picker.at_computer();
+                let entries = picker.rows(&roots).to_vec();
+                let selected = picker.selected().map(|path| path.to_path_buf());
+                if entries.is_empty() {
+                    if at_computer {
+                        ui.empty("没有找到盘符").description("直接在上面的搜索框里填路径也可以");
+                    } else if searching {
+                        ui.empty("没有匹配的目录").description("换个关键词，或点上面的常用工作区");
+                    } else {
+                        ui.empty("这个目录下没有子目录").description("可以就选它，或点「上一级」");
+                    }
+                } else {
+                    let count = entries.len();
+                    ui.list(count)
+                        .row_height(28.0)
+                        .h(280.0)
+                        .bordered()
+                        .rounded_md()
+                        .show(|ui, row| {
+                            let path = &entries[row];
+                            let name = picker::label_of(path);
+                            let hint = if searching {
+                                path.parent().map(|parent| parent.display().to_string())
+                            } else {
+                                None
+                            };
+                            let chosen = selected.as_deref() == Some(path.as_path());
+                            let background = if chosen {
+                                theme.background.mix(theme.accent, 0.16)
+                            } else {
+                                theme.background
+                            };
+                            let (_, response) = ui
+                                .container(
+                                    Style::row()
+                                        .w_fill()
+                                        .h(26.0)
+                                        .px(8)
+                                        .gap(6)
+                                        .items_center()
+                                        .rounded(4)
+                                        .bg(background),
+                                )
+                                .hover(|style| style.bg(theme.muted))
+                                .children_with_response(|ui| {
+                                    match &icon {
+                                        Some(bitmap) => {
+                                            ui.image(bitmap).size(16.0, 16.0).alt("目录");
+                                        }
+                                        None => {
+                                            ui.text("目录")
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground);
+                                        }
+                                    }
+                                    ui.text(name).text_sm().text_color(theme.foreground);
+                                    if let Some(hint) = hint {
+                                        ui.spacer();
+                                        ui.text(hint)
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground);
+                                    }
+                                });
+                            if response.double_clicked() {
+                                open = Some(path.clone());
+                            } else if response.clicked() {
+                                select = Some(path.clone());
+                            }
+                        });
+                }
+
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if at_computer {
+                        ui.text("双击一个盘符进去，或点上面的常用工作区")
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    } else if searching {
+                        ui.text(format!("{} 个结果", entries.len()))
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
+                    ui.spacer();
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    if !at_computer && ui.button("选择此目录").primary().clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        });
+
+        if let Some(path) = select {
+            picker.select(&path);
+        }
+        if let Some(dir) = open {
+            picker.go(dir);
+        }
+
+        let picked = picker.dir().to_path_buf();
+        self.picker = Some(picker);
+
+        // 固定 / 取消固定常用工作区，下一帧就能看到新的胶囊
+        if let Some(dir) = pin {
+            self.remember_dir(&dir);
+        }
+        if let Some(dir) = unpin {
+            self.recent_dirs.retain(|kept| kept != &dir);
+            self.persist();
+        }
+
+        if confirm {
+            self.add_path = picked.display().to_string();
+            if self.add_name.trim().is_empty() {
+                self.add_name = picked
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+            }
+            self.remember_dir(&picked);
+            self.close_picker(ui);
+            self.status_line = format!("已选择 {}", picked.display());
+        } else if cancel {
+            self.close_picker(ui);
         }
     }
 

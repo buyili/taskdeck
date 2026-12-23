@@ -41,6 +41,9 @@ pub struct Saved {
     /// 手动指定的 `dotnet.exe` 路径。None 表示按 PATH 查找。
     #[serde(default)]
     pub dotnet_path: Option<String>,
+    /// 常用工作区：目录选择器顶部那些一键跳转的目录，最近的排前面。
+    #[serde(default)]
+    pub recent_dirs: Vec<String>,
 }
 
 fn version() -> u32 {
@@ -65,6 +68,7 @@ impl Default for Saved {
             selected: None,
             dark: None,
             dotnet_path: None,
+            recent_dirs: Vec::new(),
         }
     }
 }

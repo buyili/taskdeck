@@ -8,7 +8,7 @@
 
 ### 1.2 适用范围
 
-TaskDeck 是 Rust + CPUI 实现的 Windows 桌面工具，用于 Android（Gradle）与 Flutter 工程的快捷构建操作。
+TaskDeck 是 Rust + CPUI 实现的 Windows 桌面工具，用于 Android（Gradle）、Flutter、C#（.NET）与 Rust（Cargo）工程的快捷构建操作。
 
 ### 1.3 术语
 
@@ -48,7 +48,7 @@ V1.0 不读取 tasks.json，原因有三：该文件允许注释、自定义变�
 | 操作系统 | Windows 10 1809 及以上、Windows 11，64 位 |
 | 技术栈 | Rust + CPUI |
 | 运行时 | 程序自带，不要求安装 .NET 或 JRE |
-| 外部依赖 | JDK、Android SDK、Gradle Wrapper、Flutter SDK、ADB 由工程或系统提供，程序不自带 |
+| 外部依赖 | JDK、Android SDK、Gradle Wrapper、Flutter SDK、ADB、.NET SDK、Rust 工具链（cargo）由工程或系统提供，程序不自带 |
 | 显示 | 支持 100% 至 200% 的 DPI 缩放 |
 
 ## 3 功能范围
@@ -58,9 +58,9 @@ V1.0 不读取 tasks.json，原因有三：该文件允许注释、自定义变�
 | 编号 | 功能 | 说明 |
 | --- | --- | --- |
 | F-01 | 工程管理 | 添加、移除、改显示名、重新识别、在资源管理器打开 |
-| F-02 | 工程识别 | 判定 Android、Flutter 或未知，定位可操作模块 |
+| F-02 | 工程识别 | 判定 Android、Flutter、C#/.NET、Rust 或未知，定位可操作模块与可执行目标 |
 | F-03 | 按钮组渲染 | 按工程类型、模块能力与环境状态展示固定动作 |
-| F-04 | 环境检测 | 检测 Gradle Wrapper、JDK、Android SDK、Flutter SDK、ADB |
+| F-04 | 环境检测 | 检测 Gradle Wrapper、JDK、Android SDK、Flutter SDK、ADB、.NET SDK、cargo |
 | F-05 | 任务执行 | 启动子进程，流式采集输出，记录退出码与耗时 |
 | F-06 | 任务控制 | 中止任务、清空控制台、复制日志 |
 | F-07 | 状态显示 | 空闲、运行中、成功、失败、已中止 |
@@ -82,9 +82,11 @@ V1.0 不读取 tasks.json，原因有三：该文件允许注释、自定义变�
 | --- | --- | --- |
 | Flutter | 根目录存在 pubspec.yaml，且文件内含顶层 flutter 节点 | 优先判定。即使存在 android 子目录的 build.gradle 也按 Flutter 处理 |
 | Android | 根目录存在 build.gradle 或 build.gradle.kts，且满足任一：存在 settings.gradle / settings.gradle.kts；存在 src/main/AndroidManifest.xml | 同时存在 gradlew 或 gradlew.bat 为强信号，可直接判定 |
+| C#/.NET | 根目录存在 `.csproj` 或 `.sln` | 唯一的 `.csproj` 优先，多个时用排序第一个并提示，没有 `.csproj` 时退回 `.sln` |
+| Rust | 根目录存在 Cargo.toml | 解析可执行目标：`[[bin]]`、`src/bin/*.rs`、`src/bin/<名字>/main.rs`、默认的 `src/main.rs`（名字取 `[package] name`） |
 | 未知 | 以上均不满足 | 只展示提示与重新识别按钮 |
 
-判定顺序固定为先 Flutter 后 Android，避免把自带 android 子目录的 Flutter 工程误判为 Android 工程。
+判定顺序固定为 Flutter → Android → C#/.NET → Rust，避免把自带 android 子目录的 Flutter 工程误判为 Android 工程；Rust 放在 C# 之后，让同时带 `.csproj` 的混合仓库（C# 壳 + Rust 原生库）仍按 C# 处理。
 
 ### 4.3 边界与冲突
 
@@ -94,7 +96,13 @@ V1.0 不读取 tasks.json，原因有三：该文件允许注释、自定义变�
 
 解析 settings.gradle / settings.gradle.kts 的 include 声明得到模块列表，再检查各模块构建脚本是否应用 `com.android.application` 插件。判定同时兼容三种写法：`com.android.application`、版本目录别名 `alias(libs.plugins.android.application)`（按 `android.application` 子串匹配）、以及显式声明 `applicationId`（部分工程把插件别名简写为 `alias(libs.plugins.android)`）。命中任一条即视为可安装模块，其余（library、dynamic-feature）只保留编译类动作。界面在工程卡片内提供模块下拉框：只有一个可安装模块时默认选中，多个时全列出并记忆用户选择。
 
-### 4.5 识别失败处理
+### 4.5 Rust 可执行目标
+
+Cargo 工程的构建动作统一在工程根目录执行，不区分 bin / lib。可执行目标从四处汇总、去重并按名字排序：`[[bin]]` 段的 `name`、`src/bin/*.rs` 的文件名、`src/bin/<名字>/main.rs` 的目录名，以及默认的 `src/main.rs`（目标名取 `[package] name`）。
+
+只有一个目标时「运行」执行 `cargo run --bin <目标>`；多个目标时默认取排序第一个，并在详情区说明「N 个可执行目标，默认运行 X」；一个目标都没有（纯库、虚拟工作区）时不生成「运行」按钮并说明原因。`[package]` 缺失、只有 `[workspace]` 时按工作区处理，按钮作用于整个工作区。
+
+### 4.6 识别失败处理
 
 未识别出类型时不渲染构建按钮，显示已检查的特征文件清单与失败原因，并提供重新识别入口。修正工程结构后可直接重新识别。
 
@@ -130,7 +138,19 @@ Flutter 的按钮组跟着**启用的目标平台**长：平台由工程根目�
 
 iOS / macOS / Linux 宿主目录只作为信息展示，不生成按钮（Windows 上构建不了），详情区平台一行注明「需要在对应系统上构建」。一个平台目录都没有时只保留依赖与清理，并在详情区提示先执行 `flutter create .`。
 
-### 5.4 命令构造规则
+### 5.4 C#/.NET 与 Rust 动作
+
+C#/.NET 的入口是唯一的 `.csproj`（没有就用 `.sln`）；Rust 统一在工程根目录执行，不用选入口文件。
+
+| 按钮 | C#/.NET 命令 | Rust 命令 | 说明 |
+| --- | --- | --- | --- |
+| 清理 | dotnet clean <入口> | cargo clean | 删除构建产物 |
+| 编译 Debug | dotnet build <入口> -c Debug | cargo build | C# 产物在 bin\Debug，Rust 在 target\debug |
+| 编译 Release | dotnet build <入口> -c Release | cargo build --release | Rust 产物在 target\release |
+| 发布 Release | dotnet publish <入口> -c Release | — | 仅 C# |
+| 运行 | — | cargo run --bin <目标> | 仅 Rust，且只在识别出可执行目标时出现 |
+
+### 5.5 命令构造规则
 
 1. 优先使用工程自带 Gradle Wrapper：Windows 用 gradlew.bat；wrapper 缺失时按钮置灰并提示执行 `gradle wrapper`，不回退系统 gradle。
 2. 工作目录固定为工程根目录，多模块通过模块前缀指定目标。
@@ -139,7 +159,7 @@ iOS / macOS / Linux 宿主目录只作为信息展示，不生成按钮（Window
 5. 命令模板用占位符表示模块名，运行时替换。
 6. 实际命令行在执行前写入输出面板首行，便于复现。
 
-### 5.5 产物定位
+### 5.6 产物定位
 
 任务成功且动作属于编译类时，从输出解析 `Built` 行得到产物路径，显示绝对路径与打开所在文件夹入口；解析失败不影响任务状态判定，只不显示产物信息。
 
@@ -152,6 +172,8 @@ iOS / macOS / Linux 宿主目录只作为信息展示，不生成按钮（Window
 | Android SDK | ANDROID_HOME / ANDROID_SDK_ROOT 或 local.properties 的 sdk.dir | 目录存在 | 仅警告 |
 | Flutter SDK | 执行 flutter --version | 退出码 0 | Flutter 动作置灰 |
 | ADB | 执行 adb version | 退出码 0 | 安装类、运行类动作置灰 |
+| .NET SDK | 扫 PATH 找 dotnet，并检查同根目录下的 sdk\ 是否有版本子目录 | 文件存在且 SDK 在 | C# 动作置灰 |
+| cargo | 扫 PATH 找 cargo.exe，找不到再查 %USERPROFILE%\.cargo\bin 与 CARGO_HOME\bin | 文件存在 | Rust 动作置灰 |
 
 工程添加或重新识别后异步检测，单项超时 3 秒，超时按不满足处理。检测期间按钮禁用并标注检测中；检测完成后按结果启用或置灰，置灰按钮悬停显示缺失原因。
 
@@ -198,9 +220,10 @@ AC-05：移除 JDK 后 Android 按钮置灰并给出修复指引。
 AC-06：重启后工程列表、模块选择、分栏尺寸完整恢复。
 AC-07：工程路径含中文与空格时编译与安装均成功，日志无乱码。
 AC-08：每次任务生成独立日志文件，导出内容与界面显示一致。
+AC-09：带 `Cargo.toml` 的目录识别为 Rust，显示清理 / 编译 / 运行按钮；纯库工程（无 `src/main.rs`、无 bin）不出现运行按钮并说明原因。
 
 ## 11 后续规划
 
 V1.1：自定义命令面板、任务历史。
-V1.2：扩展 Rust（Cargo.toml）、Node（package.json）、C#（.csproj）工程类型，多设备选择。
+V1.2：扩展 Node（package.json）工程类型，多设备选择。
 远期：ADB 设备状态联动、只读查询流水线最近一次构建结果。

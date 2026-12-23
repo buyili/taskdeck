@@ -8,6 +8,7 @@ pub enum ProjectKind {
     Android,
     Flutter,
     DotNet,
+    Rust,
     Unknown,
 }
 
@@ -17,6 +18,7 @@ impl ProjectKind {
             ProjectKind::Android => "Android",
             ProjectKind::Flutter => "Flutter",
             ProjectKind::DotNet => "C#",
+            ProjectKind::Rust => "Rust",
             ProjectKind::Unknown => "未知",
         }
     }
@@ -30,7 +32,7 @@ impl ProjectKind {
     pub fn rank(self) -> u8 {
         match self {
             ProjectKind::Android | ProjectKind::Flutter => 0,
-            ProjectKind::DotNet => 1,
+            ProjectKind::DotNet | ProjectKind::Rust => 1,
             ProjectKind::Unknown => 9,
         }
     }
@@ -173,6 +175,10 @@ pub enum TaskAction {
     DotnetBuildDebug,
     DotnetBuildRelease,
     DotnetPublish,
+    CargoClean,
+    CargoBuildDebug,
+    CargoBuildRelease,
+    CargoRun,
 }
 
 impl TaskAction {
@@ -194,6 +200,10 @@ impl TaskAction {
             TaskAction::DotnetBuildDebug => "编译 Debug",
             TaskAction::DotnetBuildRelease => "编译 Release",
             TaskAction::DotnetPublish => "发布 Release",
+            TaskAction::CargoClean => "清理",
+            TaskAction::CargoBuildDebug => "编译 Debug",
+            TaskAction::CargoBuildRelease => "编译 Release",
+            TaskAction::CargoRun => "运行",
         }
     }
 
@@ -202,17 +212,20 @@ impl TaskAction {
             TaskAction::GradleClean
             | TaskAction::FlutterClean
             | TaskAction::FlutterPubGet
-            | TaskAction::DotnetClean => "辅助",
+            | TaskAction::DotnetClean
+            | TaskAction::CargoClean => "辅助",
             TaskAction::GradleDebug
             | TaskAction::GradleRelease
             | TaskAction::DotnetBuildDebug
             | TaskAction::DotnetBuildRelease
+            | TaskAction::CargoBuildDebug
+            | TaskAction::CargoBuildRelease
             | TaskAction::FlutterApk
             | TaskAction::FlutterAab
             | TaskAction::FlutterWeb
             | TaskAction::FlutterWindows => "构建",
             TaskAction::GradleInstallDebug | TaskAction::GradleInstallRelease => "安装",
-            TaskAction::FlutterRun => "运行",
+            TaskAction::FlutterRun | TaskAction::CargoRun => "运行",
             TaskAction::DotnetPublish => "发布",
         }
     }
@@ -264,6 +277,15 @@ const DOTNET_ACTIONS: &[TaskAction] = &[
     TaskAction::DotnetPublish,
 ];
 
+/// Rust 动作。「运行」只在识别出可执行目标时出现：纯库、虚拟工作区跑 `cargo run`
+/// 只会报 "could not determine which binary to run"。
+const RUST_ACTIONS: &[TaskAction] = &[
+    TaskAction::CargoClean,
+    TaskAction::CargoBuildDebug,
+    TaskAction::CargoBuildRelease,
+    TaskAction::CargoRun,
+];
+
 /// 某工程可用的动作集合（按模块能力、平台支持裁剪）。
 pub fn actions_for(project: &Project) -> Vec<TaskAction> {
     match project.kind {
@@ -277,6 +299,11 @@ pub fn actions_for(project: &Project) -> Vec<TaskAction> {
         }
         ProjectKind::Flutter => flutter_actions(project.platforms),
         ProjectKind::DotNet => DOTNET_ACTIONS.to_vec(),
+        ProjectKind::Rust => RUST_ACTIONS
+            .iter()
+            .copied()
+            .filter(|a| *a != TaskAction::CargoRun || project.entry.is_some())
+            .collect(),
         ProjectKind::Unknown => Vec::new(),
     }
 }
@@ -394,6 +421,18 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                 refine: true,
             },
         ],
+        ProjectKind::Rust => vec![
+            Artifact {
+                label: "Debug 产物",
+                path: root.join("target").join("debug"),
+                refine: false,
+            },
+            Artifact {
+                label: "Release 产物",
+                path: root.join("target").join("release"),
+                refine: false,
+            },
+        ],
         ProjectKind::Unknown => Vec::new(),
     }
 }
@@ -506,6 +545,33 @@ pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Pa
                 program: dotnet
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "dotnet".to_string()),
+                args,
+            }
+        }
+        TaskAction::CargoClean
+        | TaskAction::CargoBuildDebug
+        | TaskAction::CargoBuildRelease
+        | TaskAction::CargoRun => {
+            let mut args: Vec<String> = Vec::new();
+            match action {
+                TaskAction::CargoClean => args.push("clean".to_string()),
+                TaskAction::CargoBuildDebug => args.push("build".to_string()),
+                TaskAction::CargoBuildRelease => {
+                    args.push("build".to_string());
+                    args.push("--release".to_string());
+                }
+                _ => {
+                    args.push("run".to_string());
+                    // 一个工程里可能有多个 bin，明确指定，别让 cargo 反问要跑哪个。
+                    if let Some(entry) = &project.entry {
+                        args.push("--bin".to_string());
+                        args.push(entry.clone());
+                    }
+                }
+            }
+            // cargo 是 exe，不用 cmd 包一层；进程创建时隐藏控制台窗口。
+            Invocation {
+                program: "cargo".to_string(),
                 args,
             }
         }
@@ -769,6 +835,48 @@ mod tests {
         assert_eq!(refine_artifact(&plain), debug);
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn rust_commands_artifacts_and_run_target() {
+        let demo = project(ProjectKind::Rust, Some("taskdeck"));
+        assert_eq!(
+            invocation_with(&demo, TaskAction::CargoBuildDebug, None).display(),
+            "cargo build"
+        );
+        assert_eq!(
+            invocation_with(&demo, TaskAction::CargoBuildRelease, None).display(),
+            "cargo build --release"
+        );
+        assert_eq!(
+            invocation_with(&demo, TaskAction::CargoClean, None).display(),
+            "cargo clean"
+        );
+        // 多个 bin 时把目标钉死，免得 cargo 反问要跑哪一个
+        assert_eq!(
+            invocation_with(&demo, TaskAction::CargoRun, None).display(),
+            "cargo run --bin taskdeck"
+        );
+
+        let dirs: Vec<PathBuf> = artifacts_for(&demo).into_iter().map(|a| a.path).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("D:\\demo\\target\\debug"),
+                PathBuf::from("D:\\demo\\target\\release"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_library_has_no_run_action() {
+        let lib = project(ProjectKind::Rust, None);
+        let actions = actions_for(&lib);
+        assert!(actions.contains(&TaskAction::CargoBuildDebug));
+        assert!(actions.contains(&TaskAction::CargoClean));
+        assert!(!actions.contains(&TaskAction::CargoRun), "库工程不该给运行");
+        // 运行是本地进程，不检查设备
+        assert!(!TaskAction::CargoRun.needs_device());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # TaskDeck
 
-Android / Flutter / C#（.NET）工程的构建操作台。添加工程目录后自动识别类型，直接给出编译、安装、打包按钮，点击即执行命令并实时输出日志。
+Android / Flutter / C#（.NET）/ Rust 工程的构建操作台。添加工程目录后自动识别类型，直接给出编译、安装、打包按钮，点击即执行命令并实时输出日志。
 
 不做 VS Code 任务文件的解析，命令由程序内置模板维护，稳定可控。
 
@@ -30,7 +30,7 @@ TaskDeck/
 │   ├── icon-source.png    图标源图（透明底，1536×1536）
 │   ├── icon.png           512×512，窗口图标
 │   ├── app.ico            16/24/32/48/64/128/256，exe 与安装包图标
-│   └── icons/             图标 64×64：android / flutter / dotnet / unknown / folder-closed / folder-open
+│   └── icons/             图标 64×64：android / flutter / dotnet / rust / unknown / folder-closed / folder-open
 ├── docs/
 │   ├── spec.md            功能规格说明书
 │   ├── ui-wireframe.md    界面线框图
@@ -44,6 +44,7 @@ TaskDeck/
 ├── scripts/
 │   ├── make-icon.ps1      源图 → icon.png + app.ico
 │   ├── make-folders.ps1   分组行图标 → folder-closed.png / folder-open.png
+│   ├── make-rust-icon.ps1 Rust 类型图标 → rust.png
 │   └── pack.ps1           构建 + 绿色 zip + setup.exe + sha256
 └── src/
     ├── main.rs      程序入口、窗口参数与窗口图标
@@ -51,7 +52,7 @@ TaskDeck/
     ├── model.rs     工程、模块、动作与命令模板
     ├── icons.rs     工程类型图标（内嵌 PNG 解码，启动时一次）
     ├── detector.rs  工程识别（特征文件 + 模块扫描 + 子目录下探 + 多候选归组）
-    ├── env.rs       环境检测（wrapper / java / flutter / adb / SDK）
+    ├── env.rs       环境检测（wrapper / java / flutter / adb / SDK / dotnet / cargo）
     ├── runner.rs    子进程启动、输出回传、进程树中止
     ├── store.rs     配置持久化
     ├── version.rs   版本号 / 构建类型 / 配置文件名（单一来源）
@@ -168,22 +169,23 @@ git push origin v0.3.13
 
 ## 已实现
 
-- 工程管理：添加（文件夹选择器）、移除、刷新识别、搜索过滤
-- 类型图标：左栏每个工程名前面是类型图标，不再占位显示「Android」「C#」文字——Android 用绿色机器人头、Flutter 用蓝色双斜杠、C# 用紫色 `C#`、未识别目录用灰色问号；图标是 64×64 PNG（`assets/icons/`），`include_bytes!` 内嵌进 exe、启动时解码一次，详情区标题同样带图标并保留类型文字
-- 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），再是 C#/.NET（目录里有 `.csproj`，没有就退回 `.sln`），其余标记未知。根目录特征文件不全时会**下探一层子目录**：像 `NotifyBridge\AndroidApp`、`NotifyBridge\WindowsReceiver` 这种「一个仓库里并排放 Android 与 C# 工程」的布局，直接把子目录当作构建根。子目录里**恰好一个**可识别工程时，父目录就是这个子工程的代理（图标与按钮组按子工程算，地址栏显示真实构建根）；**多个**时父目录不再强行挑一个，而是变成分组（见下条）
+- 工程管理：添加、移除、刷新识别、搜索过滤
+- 目录选择器：添加工程时点「浏览…」弹出的是自绘选择器（不再调 Windows 的「浏览文件夹」系统对话框）。顶部是搜索框——空着列当前目录的子目录；有词就在「当前目录 + 常用工作区」里递归按目录名找（最多 3 层、一次最多扫 800 个目录、收 200 条，跳过 `node_modules`/`target`/`build`/`dist`/`bin`/`obj`/`.git` 这些明显不是工程本体的目录），搜索词里带 `\` 时（如 `flutter\adb`）才连整条路径一起比，避免搜 `repo` 把 `D:\MyRepository` 底下几百个目录全捞出来；回车且只有一个结果时直接进入。下一行是「常用工作区」胶囊（最近选用过的目录在前、现有工程父目录在后，去重后最多 6 个，「固定当前」把当前目录钉到最前，右键胶囊移除），再往下面是可点的面包屑（第一段「此电脑」可直接点回盘符列表）、目录列表（单击选中、双击进入）与「选择此目录」。盘符根上再点「上一级」会退到「此电脑」，列出所有有卷的盘符（C:\、D:\…），所以 C 盘、U 盘里的目录一样能选；盘符根这一层不隐藏 `Windows`、`ProgramData`，只藏 `$Recycle.Bin`、`System Volume Information` 这类系统目录，而递归搜索时会把 `node_modules`/`target`/`build`/`dist`/`bin`/`obj`/`.git` 这些整棵跳过。选完回填路径、显示名留空时取目录名，并把该目录记进 `recent_dirs`
+- 类型图标：左栏每个工程名前面是类型图标，不再占位显示「Android」「C#」文字——Android 用绿色机器人头、Flutter 用蓝色双斜杠、C# 用紫色 `C#`、Rust 用砖橙色齿轮包 `R`、未识别目录用灰色问号；图标是 64×64 PNG（`assets/icons/`），`include_bytes!` 内嵌进 exe、启动时解码一次，详情区标题同样带图标并保留类型文字
+- 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），再是 C#/.NET（目录里有 `.csproj`，没有就退回 `.sln`），最后 Rust（目录里有 `Cargo.toml`），其余标记未知。Rust 排最后是为了让同时带 `.csproj` 的混合仓库（C# 壳 + Rust 原生库）仍按 C# 处理，老条目的按钮组不变。Rust 还会解析可执行目标：`[[bin]]`、`src/bin/*.rs`、`src/bin/<名字>/main.rs`、默认的 `src/main.rs`（名字取 `[package] name`）——只有一个就用它，多个取名字排序第一个并在详情区说明，一个都没有（纯库、虚拟工作区）时不出「运行」按钮。根目录特征文件不全时会**下探一层子目录**：像 `NotifyBridge\AndroidApp`、`NotifyBridge\WindowsReceiver` 这种「一个仓库里并排放 Android 与 C# 工程」的布局，直接把子目录当作构建根。子目录里**恰好一个**可识别工程时，父目录就是这个子工程的代理（图标与按钮组按子工程算，地址栏显示真实构建根）；**多个**时父目录不再强行挑一个，而是变成分组（见下条）
 - 树形结构：仓库根目录自身不是工程、子目录里又摆着多个候选工程时，父目录显示成可折叠的**分组行**——琥珀色文件夹图标、「N 个工程」，不显示状态点（它不是工程，没有环境可检测）。开合状态由文件夹图标本身表达：合着时是标准文件夹，展开时右上角有个翘起的盖子，不再单独画 ▸/▾ 箭头。点击分组行=折叠/展开（同时选中，详情区列出子工程入口）；子工程缩进挂在下面，各自是一行完整工程，可单独选中执行。分组行本身不写进配置，每次启动按目录重算；搜索命中子工程时保留父行并自动展开
 - 分组固定（`pin_root`）：按目录重算意味着识别规则一改，老条目就可能从「代理某个子工程」掉成「分组」，按钮组随之消失。所以添加/刷新时若判定为代理，会把这个子工程记进配置的 `pin_root`；之后即使规则变化或目录里多出别的工程，仍沿用它当构建根。`pin_root` 指向的子目录被删掉时自动作废、退回按目录重算
 - 多模块 Android：解析 settings.gradle 的 include，按 `com.android.application` 标记可安装模块，界面可切换目标模块
-- 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行，再按启用的平台追加 编译 APK / 编译 AAB / 编译 Web / 编译 Windows）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release），Library 模块自动隐藏安装类按钮
+- 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行，再按启用的平台追加 编译 APK / 编译 AAB / 编译 Web / 编译 Windows）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release）、Rust（清理 / 编译 Debug / 编译 Release / 运行），Library 模块与库工程自动隐藏安装、运行类按钮
 - Flutter 平台检测：按根目录的平台宿主目录（`android/`、`web/`、`windows/`、`ios/`、`macos/`、`linux/`）判断工程启用了哪些目标，纯目录判断、不跑 `flutter config`，所以探测不会弹控制台窗口。没有 `android/` 就不给 APK / AAB 按钮（像 `flutter\adb-tools` 这种只做桌面的工程，之前会白给两个必然失败的按钮），有 `web/` 才给「编译 Web」、有 `windows/` 才给「编译 Windows」。iOS / macOS / Linux 只作信息展示并注明需要在对应系统上构建；一个宿主目录都没有时只留依赖与清理，提示先跑 `flutter create .`。产物按钮同样按平台分派：APK / AAB 目录、`build\web`、`build\windows\x64\runner\Release`（旧版没有 `x64` 那层时自动退回）
-- 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB、.NET SDK，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫。.NET 只看 `dotnet` 同根目录下有没有 `sdk\<版本>`，只有运行时（`shared\`）时按钮置灰并说明
+- 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB、.NET SDK、cargo，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫。.NET 只看 `dotnet` 同根目录下有没有 `sdk\<版本>`，只有运行时（`shared\`）时按钮置灰并说明；Rust 先找 PATH 上的 `cargo`，找不到再退到 rustup 的 `%USERPROFILE%\.cargo\bin`（或 `CARGO_HOME\bin`），PATH 没刷新也能认出工具链
 - 设置：顶栏「设置」里可以手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「自动查找」改回按 PATH 找。路径存在 `dotnet_path` 里，跟着配置文件走
 - dotnet 候选列表：设置页直接列出环境里所有能找到的 `dotnet.exe`——`PATH` 的每个目录，加上 `Program Files`、`Program Files (x86)`、`%LOCALAPPDATA%\Microsoft\dotnet`、`DOTNET_ROOT`、`DOTNET_ROOT(x86)`。每条标出来源、SDK 版本（或多个版本）或「只有运行时」，有 SDK 的排前面，当前在用的标「当前」；点一下即切换，另有「重新扫描」。同一台机器上装了多个 .NET（比如用户目录下的 `~\.dotnet` 与 `C:\Program Files\dotnet`）时，不必知道路径也能挑到带 SDK 的那个
-- 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`、`dotnet build|publish|clean …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
-- 产物：「产物」分组一键在资源管理器里打开输出目录——Android 按当前模块定位到 `build\outputs\apk\debug|release`，Flutter 打开 `build\app\outputs\flutter-apk` 与 `bundle\release`，C# 打开 `bin\Debug`、`bin\Release`（只有一层框架子目录时自动进到 `net8.0-…` 里，直接看到 exe）。目录还没生成时退到最近的已存在上级并在状态行说明，不弹错误框
+- 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`、`dotnet build|publish|clean …`、`cargo build|clean|run …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
+- 产物：「产物」分组一键在资源管理器里打开输出目录——Android 按当前模块定位到 `build\outputs\apk\debug|release`，Flutter 打开 `build\app\outputs\flutter-apk` 与 `bundle\release`，C# 打开 `bin\Debug`、`bin\Release`（只有一层框架子目录时自动进到 `net8.0-…` 里，直接看到 exe），Rust 打开 `target\debug`、`target\release`。目录还没生成时退到最近的已存在上级并在状态行说明，不弹错误框
 - 单工程互斥：同一工程同一时间只跑一个任务，其他工程不受影响
 - 中止：`taskkill /T /F` 结束整棵进程树
-- 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题
+- 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题、常用工作区（`recent_dirs`）
 - 快捷键：Ctrl+O 添加工程，F5 重新识别，Ctrl+L 清空输出
 - 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
 - 构建类型区分：标题与顶栏标注 Debug/Release，两套配置文件互不干扰

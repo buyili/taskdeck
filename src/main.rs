@@ -1,4 +1,4 @@
-//! TaskDeck：Android / Flutter 工程构建操作台。
+//! TaskDeck：Android / Flutter / C# / Rust 工程构建操作台。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -8,6 +8,7 @@ mod env;
 mod icons;
 mod install;
 mod model;
+mod picker;
 mod runner;
 mod store;
 mod update;

@@ -181,6 +181,21 @@ fn probe(root: &Path) -> Option<Detect> {
         });
     }
 
+    // 4. Rust：根目录有 Cargo.toml。排在 C# 之后：同时带 .csproj 的混合仓库
+    // （C# 壳 + Rust 原生库）仍按 C# 处理，保持老条目行为不变。
+    if root.join("Cargo.toml").is_file() {
+        let (entry, note) = rust_entry(root);
+        return Some(Detect {
+            kind: ProjectKind::Rust,
+            root: root.to_path_buf(),
+            modules: Vec::new(),
+            entry,
+            note,
+            children: Vec::new(),
+            platforms: FlutterPlatforms::default(),
+        });
+    }
+
     None
 }
 
@@ -219,6 +234,132 @@ fn dotnet_entry(root: &Path) -> Option<(String, String)> {
     solutions.pop().map(|name| (name, String::new()))
 }
 
+/// Rust 工程的可执行目标，返回（默认可执行名，说明）。
+///
+/// 目标来自三处：显式 `[[bin]]`、`src/bin/*.rs`（或 `src/bin/<名字>/main.rs`）、
+/// 以及默认的 `src/main.rs`（目标名取 `[package] name`）。都没有时是纯库或虚拟
+/// 工作区，`entry` 为 `None`，界面据此隐藏「运行」——`cargo run` 在这种工程上
+/// 只会报 "could not determine which binary to run"。
+fn rust_entry(root: &Path) -> (Option<String>, String) {
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let package = toml_string(&manifest, "package", "name");
+    let workspace_only = package.is_none() && has_section(&manifest, "workspace");
+
+    let mut bins = explicit_bins(&manifest);
+    for name in src_bins(root) {
+        if !bins.iter().any(|bin| bin == &name) {
+            bins.push(name);
+        }
+    }
+    if root.join("src").join("main.rs").is_file() {
+        let name = package.clone().unwrap_or_else(|| name_of(root));
+        if !bins.iter().any(|bin| bin == &name) {
+            bins.push(name);
+        }
+    }
+    bins.sort();
+
+    match bins.len() {
+        0 if workspace_only => (
+            None,
+            "Cargo 工作区：根目录没有 [package]，按钮对整个工作区生效".to_string(),
+        ),
+        0 => (None, "库工程（没有 src/main.rs），只提供编译动作".to_string()),
+        1 => (bins.pop(), String::new()),
+        n => {
+            let first = bins[0].clone();
+            (Some(first.clone()), format!("{n} 个可执行目标，默认运行 {first}"))
+        }
+    }
+}
+
+fn has_section(text: &str, section: &str) -> bool {
+    text.lines()
+        .map(|line| line.trim())
+        .any(|line| line == format!("[{section}]"))
+}
+
+/// 取 TOML 某个段下的字符串值，只认 `key = "value"` 这一种写法：
+/// 够用来读 `[package] name`，不必为它引入 TOML 依赖。
+fn toml_string(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut current = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            current = trimmed.trim_matches(&['[', ']'][..]).trim().to_string();
+            continue;
+        }
+        if current != section {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        if let Some(value) = quoted_value(rest.trim()) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// `"名字"` → `名字`；不是双引号开头的值（数组、内联表、裸值）一律不取。
+fn quoted_value(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('"')?;
+    let value = rest.split('"').next()?;
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// `[[bin]]` 段里显式声明的目标名。
+fn explicit_bins(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_bin = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_bin = trimmed == "[[bin]]";
+            continue;
+        }
+        if !in_bin {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("name") {
+            if let Some(rest) = rest.trim_start().strip_prefix('=') {
+                if let Some(value) = quoted_value(rest.trim()) {
+                    out.push(value);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `src/bin/` 下每个 rs 文件（或含 main.rs 的子目录）都是一个可执行目标。
+fn src_bins(root: &Path) -> Vec<String> {
+    let dir = root.join("src").join("bin");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if kind.is_file() {
+            if let Some(stem) = name.strip_suffix(".rs") {
+                out.push(stem.to_string());
+            }
+        } else if kind.is_dir() && entry.path().join("main.rs").is_file() {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
 /// 根目录本身什么都不是时的说明，把缺什么列清楚。
 fn unknown(root: &Path) -> Detect {
     let pubspec = root.join("pubspec.yaml");
@@ -243,7 +384,7 @@ fn unknown(root: &Path) -> Detect {
     if !pubspec.is_file() {
         reason.push_str("缺少 pubspec.yaml；");
     }
-    reason.push_str("也没有 .csproj/.sln");
+    reason.push_str("也没有 .csproj/.sln 或 Cargo.toml");
     Detect {
         kind: ProjectKind::Unknown,
         root: root.to_path_buf(),
@@ -478,6 +619,75 @@ mod tests {
         let hit = detect(&scratch.root);
         assert_eq!(hit.kind, ProjectKind::DotNet);
         assert_eq!(hit.entry.as_deref(), Some("Solution.sln"));
+    }
+
+    #[test]
+    fn cargo_toml_is_recognized_as_rust() {
+        let scratch = Scratch::new("rust");
+        scratch.write(
+            "Cargo.toml",
+            "[package]\nname = \"taskdeck\"\nversion = \"0.1.0\"\n",
+        );
+        scratch.write("src/main.rs", "fn main() {}\n");
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::Rust);
+        assert_eq!(hit.root, scratch.root);
+        assert_eq!(hit.entry.as_deref(), Some("taskdeck"));
+        assert!(hit.note.is_empty(), "{}", hit.note);
+    }
+
+    #[test]
+    fn rust_library_and_virtual_workspace_have_no_entry() {
+        let lib = Scratch::new("rustlib");
+        lib.write("Cargo.toml", "[package]\nname = \"demo-lib\"\n");
+        lib.write("src/lib.rs", "");
+        let hit = detect(&lib.root);
+        assert_eq!(hit.kind, ProjectKind::Rust);
+        assert_eq!(hit.entry, None);
+        assert!(hit.note.contains("库工程"), "{}", hit.note);
+
+        let workspace = Scratch::new("rustws");
+        workspace.write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+        let hit = detect(&workspace.root);
+        assert_eq!(hit.kind, ProjectKind::Rust);
+        assert_eq!(hit.entry, None);
+        assert!(hit.note.contains("工作区"), "{}", hit.note);
+    }
+
+    #[test]
+    fn rust_bins_come_from_manifest_and_src_bin() {
+        let scratch = Scratch::new("rustbins");
+        scratch.write("Cargo.toml", "[package]\nname = \"tool\"\n");
+        scratch.write("src/main.rs", "fn main() {}\n");
+        scratch.write("src/bin/cli.rs", "fn main() {}\n");
+        scratch.write("src/bin/server/main.rs", "fn main() {}\n");
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::Rust);
+        assert_eq!(hit.entry.as_deref(), Some("cli"), "按名字排序取第一个");
+        assert!(hit.note.contains("3 个可执行目标"), "{}", hit.note);
+
+        let explicit = Scratch::new("rustexplicit");
+        explicit.write(
+            "Cargo.toml",
+            "[package]\nname = \"svc\"\n\n[[bin]]\nname = \"worker\"\npath = \"src/worker.rs\"\n",
+        );
+        explicit.write("src/worker.rs", "fn main() {}\n");
+        let hit = detect(&explicit.root);
+        assert_eq!(hit.entry.as_deref(), Some("worker"));
+        assert!(hit.note.is_empty(), "{}", hit.note);
+    }
+
+    #[test]
+    fn this_repo_recognizes_itself_as_rust() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let hit = detect(&root);
+        assert_eq!(hit.kind, ProjectKind::Rust);
+        assert_eq!(hit.root, root);
+        // 本仓库用 [[bin]] 显式声明了 taskdeck，和 src/main.rs 推导出的名字重合，不该重复
+        assert_eq!(hit.entry.as_deref(), Some("taskdeck"));
+        assert!(hit.note.is_empty(), "{}", hit.note);
     }
 
     #[test]

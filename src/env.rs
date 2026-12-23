@@ -22,6 +22,8 @@ pub struct EnvReport {
     /// `dotnet` 根目录下的 `sdk\`（有版本子目录）。只有运行时没有 SDK 时为空，
     /// 此时 `dotnet build` 跑不起来。
     pub dotnet_sdk: Option<PathBuf>,
+    /// Rust 工具链的 `cargo`，装 rustup 后一般在 `%USERPROFILE%\.cargo\bin`。
+    pub cargo: Option<PathBuf>,
     /// 检测耗时较长的项（flutter --version）失败原因。
     pub note: String,
 }
@@ -38,6 +40,7 @@ impl EnvReport {
             android_sdk: android_sdk(&project.build_root),
             dotnet_sdk,
             dotnet,
+            cargo: which("cargo").or_else(cargo_fallback),
             note: String::new(),
         };
         if project.kind == ProjectKind::Flutter && report.flutter.is_none() {
@@ -79,6 +82,9 @@ impl EnvReport {
                     .to_string(),
             );
         }
+        if project.kind == ProjectKind::Rust && self.cargo.is_none() {
+            out.push("未找到 cargo（Rust 工具链），Rust 工程无法编译".to_string());
+        }
         out
     }
 
@@ -88,10 +94,26 @@ impl EnvReport {
             ProjectKind::Android => self.wrapper.is_some() && self.java.is_some(),
             ProjectKind::Flutter => self.flutter.is_some(),
             ProjectKind::DotNet => self.dotnet.is_some() && self.dotnet_sdk.is_some(),
+            ProjectKind::Rust => self.cargo.is_some(),
             ProjectKind::Unknown => false,
         };
         base && (!action.needs_device() || self.adb.is_some())
     }
+}
+
+/// rustup 默认把 cargo 装在 `%USERPROFILE%\.cargo\bin`（或 `CARGO_HOME\bin`）。
+/// PATH 没刷新时，从资源管理器启动的 GUI 进程找不到它，这里补一条兜底。
+fn cargo_fallback() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("CARGO_HOME") {
+        dirs.push(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        dirs.push(PathBuf::from(profile).join(".cargo"));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join("bin").join("cargo.exe"))
+        .find(|exe| exe.is_file())
 }
 
 fn wrapper_path(root: &std::path::Path) -> Option<PathBuf> {
@@ -516,5 +538,43 @@ mod tests {
         std::fs::create_dir_all(root.join("sdk").join("8.0.100")).unwrap();
         assert!(same(sdk_dir_in(&root), &root.join("sdk")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn rust_project() -> Project {
+        Project {
+            id: "d:\\demo".to_string(),
+            path: PathBuf::from("D:\\demo"),
+            build_root: PathBuf::from("D:\\demo"),
+            display_name: "demo".to_string(),
+            kind: ProjectKind::Rust,
+            modules: Vec::new(),
+            module: None,
+            entry: Some("demo".to_string()),
+            note: String::new(),
+            parent: None,
+            implicit: false,
+            child_count: 0,
+            platforms: crate::model::FlutterPlatforms::default(),
+        }
+    }
+
+    #[test]
+    fn rust_projects_need_cargo() {
+        let project = rust_project();
+        let empty = EnvReport::default();
+        assert!(empty
+            .warnings(&project)
+            .iter()
+            .any(|warning| warning.contains("cargo")));
+        assert!(!empty.ready(&project, crate::model::TaskAction::CargoBuildDebug));
+
+        let report = EnvReport {
+            cargo: Some(PathBuf::from("C:\\Users\\me\\.cargo\\bin\\cargo.exe")),
+            ..Default::default()
+        };
+        assert!(report.warnings(&project).is_empty());
+        assert!(report.ready(&project, crate::model::TaskAction::CargoBuildDebug));
+        // 运行是本地进程，不需要 adb
+        assert!(report.ready(&project, crate::model::TaskAction::CargoRun));
     }
 }

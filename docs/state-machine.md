@@ -105,6 +105,22 @@
 - 确认：写入列表并识别，关闭弹窗
 - 取消：不改动，关闭弹窗
 
+### 选择工程目录（叠在添加工程之上）
+
+`Modal_AddOpen` → E_BrowseDir → `Modal_PickerOpen`
+- 浏览：E_PickerEnter（双击行 / 回车唯一结果 / 点常用工作区 / 点面包屑上级）
+  → `dir` 切换，`query` 清空，列表重算
+- 上退：盘符根上 E_PickerUp → `Modal_Computer`（列所有盘符），这一层不再有上级，
+  也不给「选择此目录」；双击盘符回到该盘的目录层
+- 搜索：E_PickerQuery 有词 → 在「当前目录 + 常用工作区」里递归按目录名找
+  （词里带 `\` 时连整条路径一起比）；词清空 → 回到当前目录子目录列表
+- 固定：E_PickerPinCurrent → 当前目录插到 `recent_dirs` 最前（去重、上限 8，写配置）
+- 移除：E_PickerUnpin（右键常用工作区胶囊）→ 从 `recent_dirs` 移除并写配置
+- 确认：E_PickConfirm → 回填「工程目录」、显示名为空时取目录名、`recent_dirs` 记该目录，
+  关闭选择器，回到 `Modal_AddOpen`
+- 取消：关闭选择器，回到 `Modal_AddOpen`，不改动
+- 在添加工程里取消：一并关闭选择器
+
 ### 设置
 
 `Modal_Closed` → 打开设置 → `Modal_SettingsOpen`
