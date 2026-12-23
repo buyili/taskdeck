@@ -583,7 +583,10 @@ mod tests {
             release.asset_for(install::Mode::Portable).map(|a| a.name).as_deref(),
             Some("TaskDeck-0.3.0-x64.zip")
         );
-        assert!(is_newer(version::VERSION, &release.version) || version::VERSION == "0.3.0");
+        // 版本比较只跟两份文本有关，不跟本机 VERSION 绑定：
+        // 同等版本不算更新，更低的版本能看到更新。
+        assert!(!is_newer("0.3.0", &release.version));
+        assert!(is_newer("0.2.9", &release.version));
     }
 
     #[test]

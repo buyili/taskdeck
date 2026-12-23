@@ -48,8 +48,8 @@ TaskDeck/
 
 | 信息 | Release 构建 | Debug 构建（`cargo build` / `cargo run`） |
 | --- | --- | --- |
-| 窗口标题 | `TaskDeck 0.3.0 — 任务台` | `TaskDeck 0.3.0 [Debug] — 任务台` |
-| 顶栏标签 | `v0.3.0 · Release`（灰） | `v0.3.0 · Debug`（橙） |
+| 窗口标题 | `TaskDeck <版本> — 任务台` | `TaskDeck <版本> [Debug] — 任务台` |
+| 顶栏标签 | `v<版本> · Release`（灰） | `v<版本> · Debug`（橙） |
 | 配置文件 | `%APPDATA%\TaskDeck\config.json` | `%APPDATA%\TaskDeck\config.debug.json` |
 
 两个通道各用各的工程列表，调试时改坏不影响正式那份；更新弹窗在 Debug 下会额外提示这一差异。
@@ -139,7 +139,7 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 - 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），其余标记未知
 - 多模块 Android：解析 settings.gradle 的 include，按 `com.android.application` 标记可安装模块，界面可切换目标模块
 - 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行 / 编译 APK / 编译 AAB），Library 模块自动隐藏安装类按钮
-- 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB，缺失时按钮置灰并给出说明
+- 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫
 - 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
 - 单工程互斥：同一工程同一时间只跑一个任务，其他工程不受影响
 - 中止：`taskkill /T /F` 结束整棵进程树

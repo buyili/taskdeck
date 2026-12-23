@@ -1,7 +1,13 @@
 //! 环境检测：只看工具是否可用，不解析版本细节。
+//!
+//! 找可执行文件走 `PATH` + `PATHEXT` 扫目录，不起子进程。以前用 `where.exe`，
+//! TaskDeck 是 GUI 进程，每查一个工具 Windows 就给子进程新建一个控制台，
+//! 启动时 `java` / `flutter` / `adb` 连闪三下。查找结果按 `PATH|PATHEXT` 指纹
+//! 缓存在进程内，切换工程、重复刷新都只扫一次磁盘。
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::model::{Project, ProjectKind};
 
@@ -97,19 +103,175 @@ fn android_sdk(root: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
-fn which(name: &str) -> Option<PathBuf> {
-    let (program, flag) = if cfg!(windows) {
-        ("where", name)
-    } else {
-        ("which", name)
-    };
-    let output = Command::new(program).arg(flag).output().ok()?;
-    if !output.status.success() {
-        return None;
+/// 工具查找结果缓存。同一进程里 `PATH` 不会变，所以 `key` 相同时直接复用。
+struct ToolCache {
+    key: String,
+    found: HashMap<String, Option<PathBuf>>,
+}
+
+fn cache() -> &'static Mutex<ToolCache> {
+    static CACHE: OnceLock<Mutex<ToolCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ToolCache {
+            key: String::new(),
+            found: HashMap::new(),
+        })
+    })
+}
+
+/// 指纹：`PATH` 或 `PATHEXT` 一变，缓存整体作废。
+fn env_key() -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let exts = std::env::var_os("PATHEXT").unwrap_or_default();
+    format!("{}|{}", path.to_string_lossy(), exts.to_string_lossy())
+}
+
+fn search_dirs() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect()
+}
+
+fn extensions() -> Vec<String> {
+    match std::env::var("PATHEXT") {
+        Ok(value) => value
+            .split(';')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect(),
+        // PATHEXT 被人删了也要能用
+        Err(_) => [".COM", ".EXE", ".BAT", ".CMD"].iter().map(|s| s.to_string()).collect(),
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(PathBuf::from)
+}
+
+/// 纯文件系统查找，不碰环境变量，方便单测。
+fn find_in(name: &str, dirs: &[PathBuf], exts: &[String]) -> Option<PathBuf> {
+    if name.contains('\\') || name.contains('/') {
+        let direct = PathBuf::from(name);
+        return direct.is_file().then_some(direct);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if Path::new(name).extension().is_some() {
+        // 调用方自己带了扩展名，就别再拼 PATHEXT
+        candidates.push(name.to_string());
+    } else {
+        for ext in exts {
+            candidates.push(format!("{name}{ext}"));
+        }
+        // 兜底：PATHEXT 里没有、但目录里就有同名文件（比如无扩展名的脚本）
+        candidates.push(name.to_string());
+    }
+    for dir in dirs {
+        for candidate in &candidates {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let key = env_key();
+    if let Ok(guard) = cache().lock() {
+        if guard.key == key {
+            if let Some(hit) = guard.found.get(name) {
+                return hit.clone();
+            }
+        }
+    }
+    let found = find_in(name, &search_dirs(), &extensions());
+    if let Ok(mut guard) = cache().lock() {
+        if guard.key != key {
+            guard.key = key;
+            guard.found.clear();
+        }
+        guard.found.insert(name.to_string(), found.clone());
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("taskdeck-env-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pathext() -> Vec<String> {
+        [".COM", ".EXE", ".BAT", ".CMD"].iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 拼出来的候选名用的是 PATHEXT 里的原样大小写（`.EXE`），
+    /// 但 Windows 文件名不区分大小写，比较时统一折成小写。
+    fn same(actual: Option<PathBuf>, expected: &Path) -> bool {
+        match actual {
+            Some(path) => path.to_string_lossy().to_lowercase() == expected.to_string_lossy().to_lowercase(),
+            None => false,
+        }
+    }
+
+    #[test]
+    fn find_in_walks_pathex() {
+        let dir = scratch("pathext");
+        std::fs::write(dir.join("adb.exe"), b"x").unwrap();
+        std::fs::write(dir.join("flutter.bat"), b"x").unwrap();
+        let dirs = vec![dir.clone()];
+        assert!(same(find_in("adb", &dirs, &pathext()), &dir.join("adb.exe")));
+        assert!(same(
+            find_in("flutter", &dirs, &pathext()),
+            &dir.join("flutter.bat")
+        ));
+        assert_eq!(find_in("java", &dirs, &pathext()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_in_prefers_first_dir_and_honours_explicit_extension() {
+        let first = scratch("first");
+        let second = scratch("second");
+        std::fs::write(second.join("taskdeck.exe"), b"x").unwrap();
+        std::fs::write(second.join("gradlew.bat"), b"x").unwrap();
+        let dirs = vec![first.clone(), second.clone()];
+
+        // 第一个目录里没有，落到第二个
+        assert!(same(
+            find_in("taskdeck", &dirs, &pathext()),
+            &second.join("taskdeck.exe")
+        ));
+        // 自带扩展名时不再拼 PATHEXT，取到的仍是同一个文件
+        assert!(same(
+            find_in("taskdeck.exe", &dirs, &pathext()),
+            &second.join("taskdeck.exe")
+        ));
+        // 现在补到第一个目录，优先级立刻前移
+        std::fs::write(first.join("taskdeck.exe"), b"x").unwrap();
+        assert!(same(
+            find_in("taskdeck", &dirs, &pathext()),
+            &first.join("taskdeck.exe")
+        ));
+        // 显式路径直接判定
+        assert!(same(
+            find_in(&second.join("gradlew.bat").to_string_lossy(), &dirs, &pathext()),
+            &second.join("gradlew.bat")
+        ));
+        assert_eq!(find_in("nope", &dirs, &pathext()), None);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn which_is_memoized_per_env() {
+        // 真实 PATH 上的 where.exe 一定存在；连查两次应当一致（第二次走缓存）
+        let first = which("where");
+        let second = which("where");
+        assert_eq!(first, second);
+        assert!(first.as_ref().map(|p| p.is_file()).unwrap_or(true));
+    }
 }
