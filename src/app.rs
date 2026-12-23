@@ -974,6 +974,30 @@ impl TaskDeck {
                         .text_color(theme.muted_foreground);
                 }
 
+                // Flutter 的按钮组是跟着平台长的，把扫到的平台亮出来，
+                // 按钮变少时用户一眼知道是因为这个工程没启用那个目标。
+                if project.kind == ProjectKind::Flutter {
+                    let labels = project.platforms.labels();
+                    if !labels.is_empty() {
+                        let unsupported = [
+                            project.platforms.ios.then_some("iOS"),
+                            project.platforms.macos.then_some("macOS"),
+                            project.platforms.linux.then_some("Linux"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                        let mut line = format!("平台 {}", labels.join(" / "));
+                        if !unsupported.is_empty() {
+                            line.push_str(&format!(
+                                "（{} 需要在对应系统上构建）",
+                                unsupported.join("、")
+                            ));
+                        }
+                        ui.text(line).text_sm().text_color(theme.muted_foreground);
+                    }
+                }
+
                 if project.modules.len() > 1 {
                     ui.text("目标模块").text_sm().text_color(theme.muted_foreground);
                     ui.flow().w_fill().gap(6).children(|ui| {
@@ -1046,10 +1070,17 @@ impl TaskDeck {
                             let disabled = !ready || running_here || busy_elsewhere;
                             let invocation =
                                 model::invocation_with(&project, *action, self.dotnet_path.as_deref());
+                            // 桌面目标还要 VS 的 C++ 工具链，环境检测里没查这一项，
+                            // 就在按钮上先说清楚，免得点了才发现构建不了。
+                            let tooltip = if *action == model::TaskAction::FlutterWindows {
+                                format!("{}（需要 Visual Studio 的 C++ 桌面开发工作负载）", invocation.display())
+                            } else {
+                                invocation.display()
+                            };
                             if ui
                                 .button(action.label())
                                 .disabled(disabled)
-                                .tooltip(invocation.display())
+                                .tooltip(tooltip)
                                 .clicked()
                             {
                                 self.start(*action);
@@ -1714,6 +1745,7 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
         parent: None,
         implicit: false,
         child_count,
+        platforms: detect.platforms,
     };
     let children = detect
         .children
@@ -1731,6 +1763,7 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
             parent: Some(parent_id.clone()),
             implicit: true,
             child_count: 0,
+            platforms: child.platforms,
         })
         .collect();
     Built { parent, children }
@@ -1771,6 +1804,7 @@ fn unused_align() -> Align {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::FlutterPlatforms;
 
     #[test]
     fn nearest_existing_dir_walks_up_to_an_existing_folder() {
@@ -1801,6 +1835,7 @@ mod tests {
             parent: parent.map(|p| p.to_string()),
             implicit: parent.is_some(),
             child_count,
+            platforms: FlutterPlatforms::default(),
         }
     }
 

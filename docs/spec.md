@@ -116,13 +116,19 @@ V1.0 不读取 tasks.json，原因有三：该文件允许注释、自定义变�
 
 ### 5.3 Flutter 动作
 
-| 按钮 | 命令 | 说明 |
-| --- | --- | --- |
-| 获取依赖 | flutter pub get | 修改 pubspec.yaml 后执行 |
-| 清理 | flutter clean | 清理 build 与 .dart_tool |
-| 运行 | flutter run | 需连接设备或模拟器 |
-| 编译 APK | flutter build apk | 默认 release，产物在 build/app/outputs/flutter-apk |
-| 编译 AAB | flutter build appbundle | 上架用，产物在 build/app/outputs/bundle/release |
+Flutter 的按钮组跟着**启用的目标平台**长：平台由工程根目录的平台宿主目录判定（`android/`、`web/`、`windows/`、`ios/`、`macos/`、`linux/`，由 `flutter create` 生成），纯目录判断，不执行 `flutter config`。
+
+| 按钮 | 命令 | 出现条件 | 说明 |
+| --- | --- | --- | --- |
+| 获取依赖 | flutter pub get | 总是 | 修改 pubspec.yaml 后执行 |
+| 清理 | flutter clean | 总是 | 清理 build 与 .dart_tool |
+| 运行 | flutter run | 存在 android/、web/ 或 windows/ 之一 | 默认设备运行 |
+| 编译 APK | flutter build apk | 存在 android/ | 默认 release，产物在 build/app/outputs/flutter-apk |
+| 编译 AAB | flutter build appbundle | 存在 android/ | 上架用，产物在 build/app/outputs/bundle/release |
+| 编译 Web | flutter build web | 存在 web/ | 产物在 build/web |
+| 编译 Windows | flutter build windows | 存在 windows/ | 产物在 build/windows/x64/runner/Release（旧版无 x64 层）；需 Visual Studio 的 C++ 桌面开发工作负载 |
+
+iOS / macOS / Linux 宿主目录只作为信息展示，不生成按钮（Windows 上构建不了），详情区平台一行注明「需要在对应系统上构建」。一个平台目录都没有时只保留依赖与清理，并在详情区提示先执行 `flutter create .`。
 
 ### 5.4 命令构造规则
 

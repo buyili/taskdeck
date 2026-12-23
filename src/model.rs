@@ -45,6 +45,56 @@ pub struct Module {
     pub installable: bool,
 }
 
+/// Flutter 工程启用了哪些目标平台。
+///
+/// 只按根目录下的平台宿主目录判断（`android/`、`web/`、`windows/` …）：
+/// `flutter create` 会给每个启用的平台生成一套宿主工程，没有那个目录就构建不出该目标。
+/// 这是纯目录事实，不跑 `flutter config`，避免探测时弹控制台窗口。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlutterPlatforms {
+    pub android: bool,
+    pub web: bool,
+    pub windows: bool,
+    pub ios: bool,
+    pub macos: bool,
+    pub linux: bool,
+}
+
+impl FlutterPlatforms {
+    pub fn any(self) -> bool {
+        self.android || self.web || self.windows || self.ios || self.macos || self.linux
+    }
+
+    /// 本机（Windows）上真能构建或运行的目标。
+    pub fn mobile_or_desktop_here(self) -> bool {
+        self.android || self.web || self.windows
+    }
+
+    /// 界面标签，顺序按「移动端 → 桌面 → 其它」排。
+    pub fn labels(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.android {
+            out.push("Android");
+        }
+        if self.web {
+            out.push("Web");
+        }
+        if self.windows {
+            out.push("Windows");
+        }
+        if self.ios {
+            out.push("iOS");
+        }
+        if self.macos {
+            out.push("macOS");
+        }
+        if self.linux {
+            out.push("Linux");
+        }
+        out
+    }
+}
+
 /// 一个被管理的工程。
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -70,6 +120,8 @@ pub struct Project {
     /// 目录本身不是工程、工程全在子目录里（多候选）：这里是子工程数量，
     /// 界面把它显示成可折叠的分组行，没有按钮组、没有状态点。0 表示这行本身就是工程。
     pub child_count: usize,
+    /// 目标平台（仅 Flutter 有意义，按平台宿主目录扫出来）。
+    pub platforms: FlutterPlatforms,
 }
 
 impl Project {
@@ -115,6 +167,8 @@ pub enum TaskAction {
     FlutterRun,
     FlutterApk,
     FlutterAab,
+    FlutterWeb,
+    FlutterWindows,
     DotnetClean,
     DotnetBuildDebug,
     DotnetBuildRelease,
@@ -134,6 +188,8 @@ impl TaskAction {
             TaskAction::FlutterRun => "运行",
             TaskAction::FlutterApk => "编译 APK",
             TaskAction::FlutterAab => "编译 AAB",
+            TaskAction::FlutterWeb => "编译 Web",
+            TaskAction::FlutterWindows => "编译 Windows",
             TaskAction::DotnetClean => "清理",
             TaskAction::DotnetBuildDebug => "编译 Debug",
             TaskAction::DotnetBuildRelease => "编译 Release",
@@ -152,7 +208,9 @@ impl TaskAction {
             | TaskAction::DotnetBuildDebug
             | TaskAction::DotnetBuildRelease
             | TaskAction::FlutterApk
-            | TaskAction::FlutterAab => "构建",
+            | TaskAction::FlutterAab
+            | TaskAction::FlutterWeb
+            | TaskAction::FlutterWindows => "构建",
             TaskAction::GradleInstallDebug | TaskAction::GradleInstallRelease => "安装",
             TaskAction::FlutterRun => "运行",
             TaskAction::DotnetPublish => "发布",
@@ -178,13 +236,26 @@ const ANDROID_ACTIONS: &[TaskAction] = &[
     TaskAction::GradleInstallRelease,
 ];
 
-const FLUTTER_ACTIONS: &[TaskAction] = &[
-    TaskAction::FlutterPubGet,
-    TaskAction::FlutterClean,
-    TaskAction::FlutterRun,
-    TaskAction::FlutterApk,
-    TaskAction::FlutterAab,
-];
+const FLUTTER_COMMON: &[TaskAction] = &[TaskAction::FlutterPubGet, TaskAction::FlutterClean];
+
+/// Flutter 的动作按「启用了哪些平台」长出来：没 `android/` 就不该有 APK 按钮。
+fn flutter_actions(platforms: FlutterPlatforms) -> Vec<TaskAction> {
+    let mut out = FLUTTER_COMMON.to_vec();
+    if platforms.mobile_or_desktop_here() {
+        out.push(TaskAction::FlutterRun);
+    }
+    if platforms.android {
+        out.push(TaskAction::FlutterApk);
+        out.push(TaskAction::FlutterAab);
+    }
+    if platforms.web {
+        out.push(TaskAction::FlutterWeb);
+    }
+    if platforms.windows {
+        out.push(TaskAction::FlutterWindows);
+    }
+    out
+}
 
 const DOTNET_ACTIONS: &[TaskAction] = &[
     TaskAction::DotnetClean,
@@ -193,7 +264,7 @@ const DOTNET_ACTIONS: &[TaskAction] = &[
     TaskAction::DotnetPublish,
 ];
 
-/// 某工程可用的动作集合（按模块能力裁剪）。
+/// 某工程可用的动作集合（按模块能力、平台支持裁剪）。
 pub fn actions_for(project: &Project) -> Vec<TaskAction> {
     match project.kind {
         ProjectKind::Android => {
@@ -204,7 +275,7 @@ pub fn actions_for(project: &Project) -> Vec<TaskAction> {
                 .filter(|a| installable || !a.needs_device())
                 .collect()
         }
-        ProjectKind::Flutter => FLUTTER_ACTIONS.to_vec(),
+        ProjectKind::Flutter => flutter_actions(project.platforms),
         ProjectKind::DotNet => DOTNET_ACTIONS.to_vec(),
         ProjectKind::Unknown => Vec::new(),
     }
@@ -272,27 +343,45 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                 },
             ]
         }
-        ProjectKind::Flutter => vec![
-            Artifact {
-                label: "APK 目录",
-                path: root
-                    .join("build")
-                    .join("app")
-                    .join("outputs")
-                    .join("flutter-apk"),
-                refine: false,
-            },
-            Artifact {
-                label: "AAB 目录",
-                path: root
-                    .join("build")
-                    .join("app")
-                    .join("outputs")
-                    .join("bundle")
-                    .join("release"),
-                refine: false,
-            },
-        ],
+        ProjectKind::Flutter => {
+            let mut out = Vec::new();
+            if project.platforms.android {
+                out.push(Artifact {
+                    label: "APK 目录",
+                    path: root
+                        .join("build")
+                        .join("app")
+                        .join("outputs")
+                        .join("flutter-apk"),
+                    refine: false,
+                });
+                out.push(Artifact {
+                    label: "AAB 目录",
+                    path: root
+                        .join("build")
+                        .join("app")
+                        .join("outputs")
+                        .join("bundle")
+                        .join("release"),
+                    refine: false,
+                });
+            }
+            if project.platforms.web {
+                out.push(Artifact {
+                    label: "Web 目录",
+                    path: root.join("build").join("web"),
+                    refine: false,
+                });
+            }
+            if project.platforms.windows {
+                out.push(Artifact {
+                    label: "Windows 目录",
+                    path: flutter_windows_output(&root),
+                    refine: false,
+                });
+            }
+            out
+        }
         ProjectKind::DotNet => vec![
             Artifact {
                 label: "Debug 产物",
@@ -306,6 +395,27 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
             },
         ],
         ProjectKind::Unknown => Vec::new(),
+    }
+}
+
+/// Flutter 桌面产物目录：新版多一层架构（`windows\x64\runner\Release`），
+/// 旧版没有那层。两边都不存在时给新版路径，等用户构建后再看。
+fn flutter_windows_output(root: &Path) -> PathBuf {
+    let x64 = root
+        .join("build")
+        .join("windows")
+        .join("x64")
+        .join("runner")
+        .join("Release");
+    let flat = root
+        .join("build")
+        .join("windows")
+        .join("runner")
+        .join("Release");
+    if !x64.is_dir() && flat.is_dir() {
+        flat
+    } else {
+        x64
     }
 }
 
@@ -405,6 +515,8 @@ pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Pa
                 TaskAction::FlutterClean => vec!["clean".into()],
                 TaskAction::FlutterRun => vec!["run".into()],
                 TaskAction::FlutterApk => vec!["build".into(), "apk".into()],
+                TaskAction::FlutterWeb => vec!["build".into(), "web".into()],
+                TaskAction::FlutterWindows => vec!["build".into(), "windows".into()],
                 _ => vec!["build".into(), "appbundle".into()],
             };
             if windows {
@@ -442,7 +554,14 @@ mod tests {
             parent: None,
             implicit: false,
             child_count: 0,
+            platforms: FlutterPlatforms::default(),
         }
+    }
+
+    fn flutter_with(platforms: FlutterPlatforms) -> Project {
+        let mut demo = project(ProjectKind::Flutter, None);
+        demo.platforms = platforms;
+        demo
     }
 
     #[test]
@@ -502,11 +621,127 @@ mod tests {
         assert_eq!(dirs[0], PathBuf::from("D:\\demo\\bin\\Debug"));
         assert_eq!(dirs[1], PathBuf::from("D:\\demo\\bin\\Release"));
 
-        let flutter = project(ProjectKind::Flutter, None);
+        let flutter = flutter_with(FlutterPlatforms {
+            android: true,
+            ..Default::default()
+        });
         assert!(artifacts_for(&flutter)
             .iter()
             .any(|a| a.path.ends_with("flutter-apk")));
         assert!(artifacts_for(&project(ProjectKind::Unknown, None)).is_empty());
+    }
+
+    #[test]
+    fn flutter_actions_follow_enabled_platforms() {
+        let android_only = flutter_with(FlutterPlatforms {
+            android: true,
+            ..Default::default()
+        });
+        let actions = actions_for(&android_only);
+        assert!(actions.contains(&TaskAction::FlutterApk));
+        assert!(actions.contains(&TaskAction::FlutterAab));
+        assert!(actions.contains(&TaskAction::FlutterRun));
+        assert!(!actions.contains(&TaskAction::FlutterWeb), "没有 web/ 不该有 Web 按钮");
+        assert!(
+            !actions.contains(&TaskAction::FlutterWindows),
+            "没有 windows/ 不该有 Windows 按钮"
+        );
+
+        let everything = flutter_with(FlutterPlatforms {
+            android: true,
+            web: true,
+            windows: true,
+            ..Default::default()
+        });
+        let actions = actions_for(&everything);
+        assert!(actions.contains(&TaskAction::FlutterWeb));
+        assert!(actions.contains(&TaskAction::FlutterWindows));
+
+        // 只有 iOS/macOS/Linux：本机什么都构建不了，只剩依赖与清理
+        let elsewhere = flutter_with(FlutterPlatforms {
+            ios: true,
+            macos: true,
+            linux: true,
+            ..Default::default()
+        });
+        let actions = actions_for(&elsewhere);
+        assert_eq!(actions, FLUTTER_COMMON.to_vec());
+        assert!(!actions.contains(&TaskAction::FlutterRun), "没设备可跑就不该给运行");
+
+        // 连宿主目录都没有：同样只剩依赖与清理
+        assert_eq!(
+            actions_for(&flutter_with(FlutterPlatforms::default())),
+            FLUTTER_COMMON.to_vec()
+        );
+    }
+
+    #[test]
+    fn flutter_artifacts_follow_enabled_platforms() {
+        let web = flutter_with(FlutterPlatforms {
+            web: true,
+            ..Default::default()
+        });
+        let dirs: Vec<PathBuf> = artifacts_for(&web).into_iter().map(|a| a.path).collect();
+        assert_eq!(dirs, vec![PathBuf::from("D:\\demo\\build\\web")]);
+
+        let windows = flutter_with(FlutterPlatforms {
+            windows: true,
+            ..Default::default()
+        });
+        let dirs: Vec<PathBuf> = artifacts_for(&windows).into_iter().map(|a| a.path).collect();
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from(
+                "D:\\demo\\build\\windows\\x64\\runner\\Release"
+            )]
+        );
+
+        let all = flutter_with(FlutterPlatforms {
+            android: true,
+            web: true,
+            windows: true,
+            ..Default::default()
+        });
+        let labels: Vec<&str> = artifacts_for(&all)
+            .into_iter()
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(labels, vec!["APK 目录", "AAB 目录", "Web 目录", "Windows 目录"]);
+    }
+
+    #[test]
+    fn flutter_platform_commands_map_to_flutter_subcommands() {
+        let demo = flutter_with(FlutterPlatforms {
+            web: true,
+            windows: true,
+            android: true,
+            ..Default::default()
+        });
+        let web = invocation_with(&demo, TaskAction::FlutterWeb, None).display();
+        let windows = invocation_with(&demo, TaskAction::FlutterWindows, None).display();
+        assert!(web.ends_with("build web"), "{web}");
+        assert!(windows.ends_with("build windows"), "{windows}");
+        // 其余 Flutter 动作还是 appbundle，不能被新分支带偏
+        assert!(invocation_with(&demo, TaskAction::FlutterAab, None)
+            .display()
+            .ends_with("build appbundle"));
+    }
+
+    #[test]
+    fn flutter_platform_labels_are_ordered_and_readable() {
+        let all = FlutterPlatforms {
+            android: true,
+            web: true,
+            windows: true,
+            ios: true,
+            macos: true,
+            linux: true,
+        };
+        assert_eq!(
+            all.labels(),
+            vec!["Android", "Web", "Windows", "iOS", "macOS", "Linux"]
+        );
+        assert!(!FlutterPlatforms::default().any());
     }
 
     #[test]

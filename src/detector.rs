@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::model::{Module, ProjectKind};
+use crate::model::{FlutterPlatforms, Module, ProjectKind};
 
 /// 下探一层时跳过的目录：版本库、构建缓存、依赖目录，进不进都没意义。
 const SKIP_DIRS: [&str; 9] = [
@@ -31,6 +31,8 @@ pub struct Detect {
     /// 非空即表示这是个「容器」：父目录只是个壳，工程都在下面，
     /// `kind` 为 `Unknown`，界面把它显示成可折叠的分组行。
     pub children: Vec<Detect>,
+    /// 目标平台（仅 Flutter：按平台宿主目录扫出来）。
+    pub platforms: FlutterPlatforms,
 }
 
 pub fn detect(root: &Path) -> Detect {
@@ -80,6 +82,7 @@ pub fn detect_pinned(root: &Path, pin: Option<&Path>) -> Detect {
         entry: None,
         note: String::new(),
         children,
+        platforms: FlutterPlatforms::default(),
     }
 }
 
@@ -127,13 +130,21 @@ fn probe(root: &Path) -> Option<Detect> {
     // 1. Flutter 优先：pubspec.yaml 内含顶层 flutter 节点。
     if let Ok(text) = fs::read_to_string(&pubspec) {
         if text.lines().any(|line| line.trim_start().starts_with("flutter:")) {
+            let platforms = scan_platforms(root);
+            let note = if platforms.any() {
+                String::new()
+            } else {
+                "没找到平台宿主目录（android/、web/、windows/ 等），先在这个目录跑一次 flutter create ."
+                    .to_string()
+            };
             return Some(Detect {
                 kind: ProjectKind::Flutter,
                 root: root.to_path_buf(),
                 modules: Vec::new(),
                 entry: None,
-                note: String::new(),
+                note,
                 children: Vec::new(),
+                platforms,
             });
         }
     }
@@ -153,6 +164,7 @@ fn probe(root: &Path) -> Option<Detect> {
             entry: None,
             note,
             children: Vec::new(),
+            platforms: FlutterPlatforms::default(),
         });
     }
 
@@ -165,6 +177,7 @@ fn probe(root: &Path) -> Option<Detect> {
             entry: Some(entry),
             note,
             children: Vec::new(),
+            platforms: FlutterPlatforms::default(),
         });
     }
 
@@ -238,6 +251,20 @@ fn unknown(root: &Path) -> Detect {
         entry: None,
         note: reason,
         children: Vec::new(),
+        platforms: FlutterPlatforms::default(),
+    }
+}
+
+/// Flutter 的平台宿主目录：`flutter create` 给每个启用的平台生成一套，
+/// 目录不在就构建不出那个目标。纯目录判断，不起子进程。
+fn scan_platforms(root: &Path) -> FlutterPlatforms {
+    FlutterPlatforms {
+        android: root.join("android").is_dir(),
+        web: root.join("web").is_dir(),
+        windows: root.join("windows").is_dir(),
+        ios: root.join("ios").is_dir(),
+        macos: root.join("macos").is_dir(),
+        linux: root.join("linux").is_dir(),
     }
 }
 
@@ -508,5 +535,45 @@ mod tests {
         let hit = detect_pinned(&scratch.root, Some(&pin));
         assert_eq!(hit.kind, ProjectKind::Unknown);
         assert_eq!(hit.children.len(), 2);
+    }
+
+    fn flutter_files(scratch: &Scratch, prefix: &str) {
+        scratch.write(
+            &format!("{prefix}/pubspec.yaml"),
+            "name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+    }
+
+    #[test]
+    fn flutter_platforms_come_from_the_host_dirs() {
+        let scratch = Scratch::new("flutterplat");
+        flutter_files(&scratch, ".");
+        scratch.write("android/app/build.gradle", "");
+        scratch.write("web/index.html", "");
+        scratch.write("windows/runner/main.cpp", "");
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::Flutter);
+        assert_eq!(
+            hit.platforms,
+            FlutterPlatforms {
+                android: true,
+                web: true,
+                windows: true,
+                ..Default::default()
+            }
+        );
+        assert!(hit.note.is_empty(), "{}", hit.note);
+    }
+
+    #[test]
+    fn flutter_without_host_dirs_asks_for_flutter_create() {
+        let scratch = Scratch::new("flutterbare");
+        flutter_files(&scratch, ".");
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::Flutter);
+        assert!(!hit.platforms.any());
+        assert!(hit.note.contains("flutter create"), "{}", hit.note);
     }
 }

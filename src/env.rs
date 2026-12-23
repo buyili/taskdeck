@@ -49,7 +49,13 @@ impl EnvReport {
     /// 返回与某工程相关的缺失项说明。
     pub fn warnings(&self, project: &Project) -> Vec<String> {
         let mut out = Vec::new();
-        let mobile = matches!(project.kind, ProjectKind::Android | ProjectKind::Flutter);
+        // Flutter 工程只有真的带 android/ 宿主目录时才需要 JDK / Android SDK / adb，
+        // 纯 Web 或桌面的工程不该被这些提示刷屏。
+        let mobile = match project.kind {
+            ProjectKind::Android => true,
+            ProjectKind::Flutter => project.platforms.android,
+            _ => false,
+        };
         if project.kind == ProjectKind::Android && self.wrapper.is_none() {
             out.push("缺少 Gradle Wrapper（gradlew.bat），先在工程根目录执行 gradle wrapper".to_string());
         }
