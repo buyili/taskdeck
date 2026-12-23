@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -280,6 +281,26 @@ impl TaskDeck {
             Err(error) => {
                 self.push_log(Tone::Err, format!("无法启动进程：{error}"));
                 self.status_line = "启动失败".to_string();
+            }
+        }
+    }
+
+    /// 在资源管理器里打开某处产物目录；目录还没生成时退到最近的已存在上级。
+    fn open_artifact(&mut self, artifact: &model::Artifact) {
+        match reveal_dir(&artifact.path) {
+            Ok(opened) if opened == artifact.path => {
+                self.status_line = format!("已打开 {}", artifact.path.display());
+            }
+            Ok(opened) => {
+                self.status_line = format!(
+                    "{} 还没生成，已打开上级 {}",
+                    artifact.path.display(),
+                    opened.display()
+                );
+            }
+            Err(error) => {
+                self.push_log(Tone::Err, error.clone());
+                self.status_line = error;
             }
         }
     }
@@ -757,6 +778,28 @@ impl TaskDeck {
                                 .clicked()
                             {
                                 self.start(*action);
+                            }
+                        }
+                    });
+                }
+
+                let artifacts = model::artifacts_for(&project);
+                if !artifacts.is_empty() {
+                    ui.text("产物").text_sm().text_color(theme.muted_foreground);
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        for artifact in &artifacts {
+                            let exists = artifact.path.is_dir();
+                            let tooltip = if exists {
+                                format!("在资源管理器里打开 {}", artifact.path.display())
+                            } else {
+                                format!("{} 还没生成", artifact.path.display())
+                            };
+                            if ui
+                                .button(artifact.label)
+                                .tooltip(tooltip)
+                                .clicked()
+                            {
+                                self.open_artifact(artifact);
                             }
                         }
                     });
@@ -1337,6 +1380,31 @@ impl App for TaskDeck {
     }
 }
 
+/// 从 `path` 往上找第一个真实存在的目录。
+fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let mut target = path;
+    loop {
+        if target.is_dir() {
+            return Some(target.to_path_buf());
+        }
+        target = target.parent()?;
+    }
+}
+
+/// 用资源管理器打开目录；目录不存在时向上退到最近的已存在目录，返回实际打开的那一层。
+fn reveal_dir(path: &Path) -> Result<PathBuf, String> {
+    let Some(dir) = nearest_existing_dir(path) else {
+        return Err(format!("目录不存在：{}", path.display()));
+    };
+    let mut command = Command::new("explorer");
+    command.arg(&dir);
+    install::no_window(&mut command);
+    command
+        .spawn()
+        .map_err(|error| format!("无法打开文件夹：{error}"))?;
+    Ok(dir)
+}
+
 fn build_project(path: PathBuf, name: String, module: Option<String>) -> Project {
     let detect = detector::detect(&path);
     let display_name = if name.trim().is_empty() {
@@ -1387,4 +1455,19 @@ fn is_project(path: &Path) -> bool {
 #[allow(dead_code)]
 fn unused_align() -> Align {
     Align::Start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_existing_dir_walks_up_to_an_existing_folder() {
+        let base = std::env::temp_dir().join("td-artifacts-walk");
+        std::fs::create_dir_all(&base).expect("创建临时目录");
+        let deep = base.join("build").join("outputs").join("apk").join("debug");
+        assert_eq!(nearest_existing_dir(&deep), Some(base.clone()));
+        assert_eq!(nearest_existing_dir(&base), Some(base.clone()));
+        std::fs::remove_dir_all(&base).ok();
+    }
 }

@@ -199,6 +199,78 @@ pub fn actions_for(project: &Project) -> Vec<TaskAction> {
     }
 }
 
+/// 一处构建产物的所在目录，界面「产物」分组点一下就用资源管理器打开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    pub label: &'static str,
+    pub path: PathBuf,
+}
+
+/// 某工程构建后会写出的目录。目录可能还没生成（没构建过），由界面按需提示。
+pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
+    let root = project.build_root.clone();
+    match project.kind {
+        ProjectKind::Android => {
+            // `:app` → `app`，`:feature:chat` → `feature/chat`，`:` → 构建根。
+            let base = match &project.module {
+                Some(module) => {
+                    let mut path = root.clone();
+                    for part in module
+                        .trim_start_matches(':')
+                        .split(':')
+                        .filter(|part| !part.is_empty())
+                    {
+                        path.push(part);
+                    }
+                    path
+                }
+                None => root.clone(),
+            };
+            let outputs = base.join("build").join("outputs").join("apk");
+            vec![
+                Artifact {
+                    label: "Debug 产物",
+                    path: outputs.join("debug"),
+                },
+                Artifact {
+                    label: "Release 产物",
+                    path: outputs.join("release"),
+                },
+            ]
+        }
+        ProjectKind::Flutter => vec![
+            Artifact {
+                label: "APK 目录",
+                path: root
+                    .join("build")
+                    .join("app")
+                    .join("outputs")
+                    .join("flutter-apk"),
+            },
+            Artifact {
+                label: "AAB 目录",
+                path: root
+                    .join("build")
+                    .join("app")
+                    .join("outputs")
+                    .join("bundle")
+                    .join("release"),
+            },
+        ],
+        ProjectKind::DotNet => vec![
+            Artifact {
+                label: "Debug 产物",
+                path: root.join("bin").join("Debug"),
+            },
+            Artifact {
+                label: "Release 产物",
+                path: root.join("bin").join("Release"),
+            },
+        ],
+        ProjectKind::Unknown => Vec::new(),
+    }
+}
+
 /// 一条待执行的命令。
 #[derive(Debug, Clone)]
 pub struct Invocation {
@@ -364,6 +436,36 @@ mod tests {
             invocation_with(&demo, TaskAction::DotnetBuildRelease, None).display(),
             "dotnet build -c Release"
         );
+    }
+
+    #[test]
+    fn artifacts_point_at_build_output_dirs() {
+        let mut android = project(ProjectKind::Android, None);
+        assert_eq!(
+            artifacts_for(&android)[0].path,
+            PathBuf::from("D:\\demo\\build\\outputs\\apk\\debug")
+        );
+        android.module = Some(":app".to_string());
+        assert_eq!(
+            artifacts_for(&android)[1].path,
+            PathBuf::from("D:\\demo\\app\\build\\outputs\\apk\\release")
+        );
+        android.module = Some(":feature:chat".to_string());
+        assert_eq!(
+            artifacts_for(&android)[0].path,
+            PathBuf::from("D:\\demo\\feature\\chat\\build\\outputs\\apk\\debug")
+        );
+
+        let net = project(ProjectKind::DotNet, Some("App.csproj"));
+        let dirs: Vec<PathBuf> = artifacts_for(&net).into_iter().map(|a| a.path).collect();
+        assert_eq!(dirs[0], PathBuf::from("D:\\demo\\bin\\Debug"));
+        assert_eq!(dirs[1], PathBuf::from("D:\\demo\\bin\\Release"));
+
+        let flutter = project(ProjectKind::Flutter, None);
+        assert!(artifacts_for(&flutter)
+            .iter()
+            .any(|a| a.path.ends_with("flutter-apk")));
+        assert!(artifacts_for(&project(ProjectKind::Unknown, None)).is_empty());
     }
 
     #[test]
