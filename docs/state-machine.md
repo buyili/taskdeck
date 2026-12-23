@@ -152,7 +152,7 @@
 
 ### 资源管理器右键菜单
 
-不属于界面状态机：注册表项（`HKCU\Software\Classes\*\shell\<key>` 管文件、`…\Directory\shell\<key>` 管文件夹）
+不属于界面状态机：注册表项（`HKCU\Software\Classes\*\shell\<key>` 管文件、`…\Directory\shell\<key>` 管文件夹、`…\Directory\Background\shell\<key>` 管文件夹空白处）
 由 E_ShellMenuToggle 写入 / 删除，Windows 由它拉起 `taskdeck.exe --add "<路径>"`（右键的是文件，程序先落到
 该文件所在的工程目录；右键的是文件夹就直接用它），之后走 E_IncomingDir / E_AddProject。
 

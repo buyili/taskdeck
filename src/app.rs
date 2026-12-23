@@ -1686,7 +1686,7 @@ impl TaskDeck {
                     .text_color(theme.foreground);
                 match &self.menu_state {
                     shell_menu::State::Missing => {
-                        ui.text("未注册，右键文件时看不到 TaskDeck")
+                        ui.text("未注册，右键时看不到 TaskDeck")
                             .text_sm()
                             .text_color(theme.muted_foreground);
                     }
@@ -1695,7 +1695,7 @@ impl TaskDeck {
                             ("已注册，但指向别的 exe，建议更新", theme.warning)
                         } else {
                             (
-                                "已注册：右键任意文件或文件夹可用，文件取它所在的工程目录",
+                                "已注册：右键文件、文件夹或文件夹空白处可用，文件取它所在的工程目录",
                                 theme.muted_foreground,
                             )
                         };
@@ -1791,7 +1791,7 @@ impl TaskDeck {
                 Ok(()) => {
                     self.menu_state = shell_menu::status();
                     self.status_line = if self.menu_state.installed() {
-                        "右键菜单已注册：资源管理器里右键任意文件或文件夹即可".to_string()
+                        "右键菜单已注册：右键文件、文件夹或文件夹空白处即可".to_string()
                     } else {
                         "注册表写完了，但没读回菜单项，可能被安全软件拦了".to_string()
                     };

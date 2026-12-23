@@ -1,18 +1,19 @@
 //! Windows 资源管理器右键菜单「用 TaskDeck 打开」。
 //!
-//! 菜单项注册在 HKCU 下，不需要管理员权限，写两处：
+//! 菜单项注册在 HKCU 下，不需要管理员权限，写三处：
 //!
 //! | 右键位置 | 注册表位置 | 传进来的路径 |
 //! | --- | --- | --- |
 //! | 任意文件 | `HKCU\Software\Classes\*\shell\<key>` | `%1` |
 //! | 文件夹 | `HKCU\Software\Classes\Directory\shell\<key>` | `%1` |
+//! | 文件夹空白处 | `HKCU\Software\Classes\Directory\Background\shell\<key>` | `%V` |
 //!
-//! `command` 里留 `%1`，Shell 把被右键的路径替换进去；程序拿这个路径找工程目录——
+//! `command` 里留占位符，Shell 把被右键的路径替换进去；程序拿这个路径找工程目录——
 //! 本身是目录就用它，是文件就从它所在目录往上找最近的可识别工程根（右键 `src\main.rs`
-//! 也能落到 `Cargo.toml` 那一层）。
+//! 也能落到 `Cargo.toml` 那一层）。`Directory\Background`（文件夹里的空白处）没有 `%1`，
+//! 用 `%V` 拿当前所在目录，于是「在某个工程目录里点空白处」也能直接加进来。
 //!
-//! 0.3.14 曾在 `Directory\Background`（文件夹空白处）写过一处，0.3.16 起不再写，
-//! 安装和卸载时会顺手删掉那个旧键。
+//! 0.3.14 写过 `Directory\Background`，0.3.16 一度删掉，0.3.18 起恢复为正式的一处。
 //!
 //! Debug 与 Release 用不同的 key，能共存、互不覆盖：
 //!
@@ -26,10 +27,13 @@
 
 use std::process::{Command, Stdio};
 
-/// 右键对象与它传给程序的占位符：`*` 管文件，`Directory` 管文件夹。
-const SCOPES: [(&str, &str); 2] = [("*", "%1"), ("Directory", "%1")];
-/// 0.3.14 用过、之后不再写的旧位置（文件夹空白处）。
-const LEGACY_SCOPES: [&str; 1] = ["Directory\\Background"];
+/// 右键对象与它传给程序的占位符：`*` 管文件，`Directory` 管文件夹，
+/// `Directory\Background` 管文件夹里的空白处（那里没有 `%1`，用 `%V` 拿当前目录）。
+const SCOPES: [(&str, &str); 3] = [
+    ("*", "%1"),
+    ("Directory", "%1"),
+    ("Directory\\Background", "%V"),
+];
 
 /// 当前构建模式对应的 key 与文案。
 pub struct Menu {
@@ -73,14 +77,6 @@ impl Menu {
         SCOPES
             .iter()
             .map(|(scope, arg)| (self.path_for(scope), *arg))
-            .collect()
-    }
-
-    /// 0.3.14 写在 `Directory\Background` 的旧项，安装 / 卸载时清掉。
-    fn legacy_paths(&self) -> Vec<String> {
-        LEGACY_SCOPES
-            .iter()
-            .map(|scope| self.path_for(scope))
             .collect()
     }
 }
@@ -138,12 +134,6 @@ pub fn status() -> State {
 pub fn install() -> Result<(), String> {
     let menu = current();
     let exe = exe_path();
-    // 0.3.14 写在 Directory\Background，先把那个旧键搬走，免得右键里出现两个 TaskDeck
-    for legacy in menu.legacy_paths() {
-        if exists(&legacy) {
-            let _ = run_reg(&["delete", &legacy, "/f"]);
-        }
-    }
     for (key, arg) in menu.scopes() {
         add_default(&key, menu.label).map_err(|err| format!("{key}：{err}"))?;
         add_default(&format!("{key}\\Icon"), &format!("\"{exe}\""))
@@ -154,11 +144,11 @@ pub fn install() -> Result<(), String> {
     Ok(())
 }
 
-/// 删掉整棵菜单项子树（含 0.3.14 的旧位置）；没装过也算成功。
+/// 删掉整棵菜单项子树（文件 / 文件夹 / 文件夹空白处三处）；没装过也算成功。
 pub fn uninstall() -> Result<(), String> {
     let menu = current();
     let mut errors = Vec::new();
-    let keys = menu.scopes().into_iter().map(|(key, _)| key).chain(menu.legacy_paths());
+    let keys = menu.scopes().into_iter().map(|(key, _)| key);
     for key in keys {
         if !exists(&key) {
             continue;
@@ -316,18 +306,18 @@ mod tests {
     }
 
     #[test]
-    fn scopes_cover_files_and_folders() {
+    fn scopes_cover_files_folders_and_background() {
         let menu = current();
         let scopes = menu.scopes();
-        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes.len(), 3);
         assert_eq!(scopes[0].0, menu.reg_path());
         assert!(scopes[0].0.contains("\\Classes\\*\\shell\\"));
         assert!(scopes[1].0.contains("\\Classes\\Directory\\shell\\"));
-        assert!(scopes.iter().all(|(_, arg)| *arg == "%1"));
-        // 0.3.14 的「文件夹空白处」仍在清理名单里，且 Directory 不能再被当成旧项
-        let legacy = menu.legacy_paths();
-        assert_eq!(legacy.len(), 1);
-        assert!(legacy[0].contains("\\Directory\\Background\\shell\\"));
+        assert!(scopes[2].0.contains("\\Classes\\Directory\\Background\\shell\\"));
+        // 文件和文件夹用 %1，文件夹空白处没有 %1，用 %V
+        assert_eq!(scopes[0].1, "%1");
+        assert_eq!(scopes[1].1, "%1");
+        assert_eq!(scopes[2].1, "%V");
     }
 
     #[test]
@@ -372,15 +362,11 @@ mod tests {
         assert!(state.installed());
         assert!(!state.stale(&exe_path()), "装好之后不该是过期状态");
         assert!(state.stale("C:\\nowhere\\other.exe"));
-        // 文件、文件夹两处 command 都要落好，且带 --add "%1"
+        // 三处 command 都要落好，且带各自的占位符
         for (key, arg) in current().scopes() {
             let command =
                 read_default(&format!("{key}\\command")).unwrap_or_else(|| panic!("缺 command：{key}"));
             assert!(command.ends_with(&format!("--add \"{arg}\"")));
-        }
-        // 顺手验证旧位置被清干净
-        for legacy in current().legacy_paths() {
-            assert!(!exists(&legacy), "旧项该被删掉：{legacy}");
         }
 
         uninstall().expect("移除");
