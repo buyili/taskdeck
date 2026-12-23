@@ -12,10 +12,27 @@ use crate::env::EnvReport;
 use crate::model::{self, Project, ProjectKind, TaskAction};
 use crate::runner::{self, RunEvent};
 use crate::store::{self, Saved, SavedProject};
+use crate::update::{self, Release};
+use crate::version;
 
 const LOG_LIMIT: usize = 5000;
 /// 中止后等待退出事件的兜底时长。
 const ABORT_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 更新检查的界面状态。
+enum UpdateUi {
+    Idle,
+    Checking,
+    /// 查到新版本。
+    Available(Release),
+    /// 已是最新，附带远端版本号便于核对。
+    UpToDate(String),
+    /// 正在下载安装包，附带进度文字。
+    Downloading(String),
+    /// 安装包已就位。
+    Ready { path: PathBuf, version: String },
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -62,6 +79,9 @@ pub struct TaskDeck {
     add_path: String,
     add_name: String,
     status_line: String,
+    update: UpdateUi,
+    update_rx: Option<Receiver<update::Event>>,
+    update_open: bool,
 }
 
 impl TaskDeck {
@@ -83,6 +103,9 @@ impl TaskDeck {
             add_path: String::new(),
             add_name: String::new(),
             status_line: String::new(),
+            update: UpdateUi::Idle,
+            update_rx: None,
+            update_open: false,
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
@@ -261,6 +284,83 @@ impl TaskDeck {
         self.abort_at = None;
     }
 
+    // ---------- 更新 ----------
+
+    fn begin_check(&mut self) {
+        if matches!(self.update, UpdateUi::Checking | UpdateUi::Downloading(_)) {
+            return;
+        }
+        self.update = UpdateUi::Checking;
+        self.update_rx = Some(update::spawn_check());
+        self.update_open = true;
+        self.status_line = "正在检查更新…".to_string();
+    }
+
+    fn begin_download(&mut self, asset: update::Asset) {
+        self.update = UpdateUi::Downloading("正在连接下载源…".to_string());
+        self.update_rx = Some(update::spawn_download(asset));
+        self.update_open = true;
+        self.status_line = "正在下载安装包…".to_string();
+    }
+
+    fn poll_update(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = self.update_rx.as_ref() {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                update::Event::Checked(Ok(release)) => {
+                    self.update_rx = None;
+                    if update::has_update(&release) {
+                        self.status_line = format!("发现新版本 {}", release.version);
+                        self.update = UpdateUi::Available(release);
+                    } else {
+                        self.status_line = format!("已是最新版本（{}）", release.version);
+                        self.update = UpdateUi::UpToDate(release.version);
+                    }
+                }
+                update::Event::Checked(Err(error)) => {
+                    self.update_rx = None;
+                    self.status_line = format!("检查更新失败：{error}");
+                    self.update = UpdateUi::Failed(error);
+                }
+                update::Event::Progress(text) => {
+                    if let UpdateUi::Downloading(_) = self.update {
+                        self.update = UpdateUi::Downloading(text);
+                    }
+                }
+                update::Event::Downloaded(Ok(path)) => {
+                    self.update_rx = None;
+                    self.status_line = "安装包已下载，正在启动安装程序".to_string();
+                    match update::run_installer(&path) {
+                        Ok(()) => {
+                            let version_text = path
+                                .file_stem()
+                                .map(|stem| stem.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.update = UpdateUi::Ready {
+                                path,
+                                version: version_text,
+                            };
+                        }
+                        Err(error) => {
+                            self.status_line = error.clone();
+                            self.update = UpdateUi::Failed(error);
+                        }
+                    }
+                }
+                update::Event::Downloaded(Err(error)) => {
+                    self.update_rx = None;
+                    self.status_line = format!("下载失败：{error}");
+                    self.update = UpdateUi::Failed(error);
+                }
+            }
+        }
+    }
+
     fn poll(&mut self) {
         self.settle_abort();
         let Some(run) = self.running.as_mut() else {
@@ -327,7 +427,19 @@ impl TaskDeck {
             .children(|ui| {
                 ui.text("TaskDeck").text_color(theme.foreground);
                 ui.text("任务台").text_sm().text_color(theme.muted_foreground);
+                // 版本 + 构建类型：Debug 用警示色，避免和正式版看混
+                let version_color = if version::IS_DEBUG {
+                    theme.warning
+                } else {
+                    theme.muted_foreground
+                };
+                ui.text(version::label())
+                    .text_sm()
+                    .text_color(version_color);
                 ui.spacer();
+                if ui.button("检查更新").small().clicked() {
+                    self.begin_check();
+                }
                 let label = match self.dark {
                     Some(true) => "深色",
                     Some(false) => "浅色",
@@ -652,11 +764,176 @@ impl TaskDeck {
             });
     }
 
+    fn update_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("update") {
+            return;
+        }
+        let theme = ui.theme();
+        let mut close = false;
+        let mut retry = false;
+        let mut download: Option<update::Asset> = None;
+        let mut open_page: Option<String> = None;
+        let mut rerun: Option<PathBuf> = None;
+
+        let _ = ui.dialog("update").title("检查更新").children(|ui| {
+            ui.column().w(620.0).gap(10).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("当前版本")
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                    ui.text(version::label()).text_sm();
+                });
+                if version::IS_DEBUG {
+                    let hint = format!(
+                        "这是调试构建：更新会装成正式版，调试期间的工程列表留在 config.debug.json（{}）",
+                        store::dir().join(version::config_file()).display()
+                    );
+                    ui.text(hint).text_sm().text_color(theme.warning);
+                }
+
+                match &self.update {
+                    UpdateUi::Idle | UpdateUi::Checking => {
+                        ui.text("正在查询更新源…");
+                    }
+                    UpdateUi::UpToDate(remote) => {
+                        ui.text(format!("已是最新版本（远端最新 {remote}）"));
+                    }
+                    UpdateUi::Failed(error) => {
+                        ui.text("更新没走通").text_color(theme.danger);
+                        ui.text(error.clone())
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
+                    UpdateUi::Downloading(progress) => {
+                        ui.text("正在下载安装包…");
+                        ui.text(progress.clone())
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
+                    UpdateUi::Ready { path, version } => {
+                        ui.text(format!("安装包已就位：{version}"));
+                        ui.text(path.display().to_string())
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                        ui.text("安装向导已启动；如果它提示 TaskDeck 正在运行，允许它关闭即可。")
+                            .text_sm();
+                    }
+                    UpdateUi::Available(release) => {
+                        let date = if release.published.is_empty() {
+                            "发布日期未知".to_string()
+                        } else {
+                            release.published.clone()
+                        };
+                        ui.text(format!("发现新版本 {}（{date}）", release.version));
+                        // 说明当纯文本展示：每行截断到 60 字，避免长行把弹窗撑坏
+                        let notes: String = release
+                            .notes
+                            .lines()
+                            .take(8)
+                            .map(|line| {
+                                let line = line.trim();
+                                if line.chars().count() > 60 {
+                                    let short: String = line.chars().take(60).collect();
+                                    format!("{short}…")
+                                } else {
+                                    line.to_string()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !notes.trim().is_empty() {
+                            ui.text(notes)
+                                .text_sm()
+                                .text_color(theme.muted_foreground);
+                        }
+                        if release.setup.is_none() {
+                            ui.text("这一版没有提供单文件安装包，请在网页上下载。")
+                                .text_sm()
+                                .text_color(theme.warning);
+                        }
+                    }
+                }
+
+                // 弹窗内 justify_end / spacer / items_end 都会算错可用宽度把按钮挤到裁剪区外，
+                // 这里固定宽度 + 左对齐，保证按钮永远完整可见
+                ui.row().w(600.0).gap(8).children(|ui| {
+                    match &self.update {
+                        UpdateUi::Available(release) => {
+                            if ui.button("稍后").clicked() {
+                                close = true;
+                            }
+                            if !release.page.is_empty() && ui.button("打开下载页").clicked() {
+                                open_page = Some(release.page.clone());
+                            }
+                            if let Some(asset) = release.setup.clone() {
+                                if ui.button("下载并安装").primary().clicked() {
+                                    download = Some(asset);
+                                }
+                            }
+                        }
+                        UpdateUi::Ready { path, .. } => {
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                            if ui.button("再次运行安装程序").primary().clicked() {
+                                rerun = Some(path.clone());
+                            }
+                        }
+                        UpdateUi::Failed(_) => {
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                            if ui.button("重试").primary().clicked() {
+                                retry = true;
+                            }
+                        }
+                        UpdateUi::Downloading(_) => {
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        }
+                        _ => {
+                            if ui.button("关闭").primary().clicked() {
+                                close = true;
+                            }
+                        }
+                    };
+                });
+            });
+        });
+
+        if close {
+            ui.close_dialog("update");
+        }
+        if retry {
+            self.begin_check();
+        }
+        if let Some(url) = open_page {
+            if let Err(error) = update::open_page(&url) {
+                self.status_line = error;
+            }
+        }
+        if let Some(asset) = download {
+            self.begin_download(asset);
+        }
+        if let Some(path) = rerun {
+            if let Err(error) = update::run_installer(&path) {
+                self.status_line = error;
+            }
+        }
+    }
+
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
         if self.add_open {
             self.add_open = false;
             ui.open_dialog("add");
         }
+        if self.update_open {
+            self.update_open = false;
+            ui.open_dialog("update");
+        }
+
+        self.update_dialog(ui);
 
         if ui.is_dialog_open("add") {
             let mut confirm = false;
@@ -739,6 +1016,7 @@ impl App for TaskDeck {
 
         self.poll();
         self.shortcuts(ui);
+        self.poll_update();
 
         let mut left = self.left_width;
         let mut console = self.console_height;
@@ -771,6 +1049,9 @@ impl App for TaskDeck {
 
         if self.running.is_some() {
             ui.request_repaint_after(Duration::from_millis(120));
+        }
+        if self.update_rx.is_some() {
+            ui.request_repaint_after(update::POLL_INTERVAL);
         }
     }
 }

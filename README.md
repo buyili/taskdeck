@@ -36,8 +36,39 @@ TaskDeck/
     ├── detector.rs  工程识别（特征文件 + 模块扫描）
     ├── env.rs       环境检测（wrapper / java / flutter / adb / SDK）
     ├── runner.rs    子进程启动、输出回传、进程树中止
-    └── store.rs     配置持久化
+    ├── store.rs     配置持久化
+    ├── version.rs   版本号 / 构建类型 / 配置文件名（单一来源）
+    └── update.rs    查 GitHub Release、下载安装包、拉起安装向导
 ```
+
+## 版本与构建类型
+
+版本号只写在 `Cargo.toml` 的 `version`，代码里统一走 `version.rs`：
+
+| 信息 | Release 构建 | Debug 构建（`cargo build` / `cargo run`） |
+| --- | --- | --- |
+| 窗口标题 | `TaskDeck 0.2.0 — 任务台` | `TaskDeck 0.2.0 [Debug] — 任务台` |
+| 顶栏标签 | `v0.2.0 · Release`（灰） | `v0.2.0 · Debug`（橙） |
+| 配置文件 | `%APPDATA%\TaskDeck\config.json` | `%APPDATA%\TaskDeck\config.debug.json` |
+
+两个通道各用各的工程列表，调试时改坏不影响正式那份；更新弹窗在 Debug 下会额外提示这一差异。
+
+## 检查更新
+
+顶栏「检查更新」→ 请求 `https://api.github.com/repos/buyili/taskdeck/releases/latest`，比对 `tag_name` 与本机版本：
+
+- 已是最新：显示远端版本号
+- 有新版本：显示版本、发布日期、Release 说明，可「打开下载页」或「下载并安装」
+- 下载并安装：`curl.exe` 把 `*-setup.exe` 落到 `%TEMP%\TaskDeck-update\`，校验字节数后交互式拉起 NSIS 向导（不用 `/S`，让用户自己点）
+
+更新源可用环境变量临时覆盖，便于本地联调：
+
+```powershell
+$env:TASKDECK_UPDATE_API = 'http://127.0.0.1:8765/latest.json'
+target\release\taskdeck.exe
+```
+
+失败会区分「连不上更新源」「HTTP 401/403（私有仓库或频率限制）」「404（还没有 Release）」「数据解析失败」，原文显示在弹窗里。
 
 ## 运行
 
@@ -91,6 +122,9 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 - 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题
 - 快捷键：Ctrl+O 添加工程，F5 重新识别，Ctrl+L 清空输出
 - 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
+- 构建类型区分：标题与顶栏标注 Debug/Release，两套配置文件互不干扰
+- 版本显示：顶栏常驻 `v<版本> · <通道>`
+- 在线更新：查 GitHub 最新 Release、版本比对、下载 setup.exe、拉起安装向导；支持 `TASKDECK_UPDATE_API` 覆盖源
 
 ## 待办
 

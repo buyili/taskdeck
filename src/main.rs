@@ -8,6 +8,8 @@ mod env;
 mod model;
 mod runner;
 mod store;
+mod update;
+mod version;
 
 use cpui::{Appearance, Bitmap, Options};
 
@@ -22,7 +24,7 @@ fn main() -> Result<(), cpui::Error> {
         None => Appearance::System,
     };
 
-    let mut options = Options::new("TaskDeck — 任务台")
+    let mut options = Options::new(&version::title())
         .size(1100, 720)
         .min_size(880, 560)
         .centered()

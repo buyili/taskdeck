@@ -1,8 +1,11 @@
 //! 配置持久化：`%APPDATA%\TaskDeck\config.json`。
+//! Debug 构建写 `config.debug.json`，调试期间的工程列表不会污染正式版配置。
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+use crate::version;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedProject {
@@ -63,7 +66,7 @@ pub fn dir() -> PathBuf {
 }
 
 pub fn load() -> Saved {
-    let path = dir().join("config.json");
+    let path = dir().join(version::config_file());
     let Ok(text) = std::fs::read_to_string(path) else {
         return Saved::default();
     };
@@ -74,6 +77,6 @@ pub fn save(saved: &Saved) {
     let folder = dir();
     let _ = std::fs::create_dir_all(&folder);
     if let Ok(text) = serde_json::to_string_pretty(saved) {
-        let _ = std::fs::write(folder.join("config.json"), text);
+        let _ = std::fs::write(folder.join(version::config_file()), text);
     }
 }
