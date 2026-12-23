@@ -9,6 +9,7 @@ use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, Shortcut, Styl
 
 use crate::detector;
 use crate::env::EnvReport;
+use crate::install;
 use crate::model::{self, Project, ProjectKind, TaskAction};
 use crate::runner::{self, RunEvent};
 use crate::store::{self, Saved, SavedProject};
@@ -82,6 +83,10 @@ pub struct TaskDeck {
     update: UpdateUi,
     update_rx: Option<Receiver<update::Event>>,
     update_open: bool,
+    /// 安装版还是便携版，启动时算一次（要查注册表，不能每帧查）。
+    install_mode: install::Mode,
+    /// 便携版替换脚本已交接，下一帧退出进程让脚本接管。
+    quitting: bool,
 }
 
 impl TaskDeck {
@@ -106,6 +111,8 @@ impl TaskDeck {
             update: UpdateUi::Idle,
             update_rx: None,
             update_open: false,
+            install_mode: install::mode(),
+            quitting: false,
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
@@ -297,6 +304,11 @@ impl TaskDeck {
     }
 
     fn begin_download(&mut self, asset: update::Asset) {
+        // 自更新会覆盖 exe 并退出进程，跑任务时绝对不能动手
+        if self.running.is_some() {
+            self.status_line = "有任务正在执行，等它结束再更新".to_string();
+            return;
+        }
         self.update = UpdateUi::Downloading("正在连接下载源…".to_string());
         self.update_rx = Some(update::spawn_download(asset));
         self.update_open = true;
@@ -334,6 +346,27 @@ impl TaskDeck {
                 }
                 update::Event::Downloaded(Ok(path)) => {
                     self.update_rx = None;
+                    let is_zip = path
+                        .extension()
+                        .map(|ext| ext.eq_ignore_ascii_case("zip"))
+                        .unwrap_or(false);
+                    if is_zip {
+                        // 便携版：解压 + 写替换脚本，交接后本进程退出
+                        self.status_line = "包已下载，正在准备替换文件…".to_string();
+                        match update::apply_portable(&path) {
+                            Ok(()) => {
+                                self.status_line =
+                                    "文件将被替换，TaskDeck 会自己重启".to_string();
+                                self.quitting = true;
+                            }
+                            Err(error) => {
+                                let _ = update::reveal(&path);
+                                self.status_line = error.clone();
+                                self.update = UpdateUi::Failed(error);
+                            }
+                        }
+                        continue;
+                    }
                     self.status_line = "安装包已下载，正在启动安装程序".to_string();
                     match update::run_installer(&path) {
                         Ok(()) => {
@@ -783,6 +816,22 @@ impl TaskDeck {
                         .text_color(theme.muted_foreground);
                     ui.text(version::label()).text_sm();
                 });
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("安装方式")
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                    let text = match self.install_mode {
+                        install::Mode::Installed => format!(
+                            "{}（下载 setup.exe 覆盖安装）",
+                            install::Mode::Installed.label()
+                        ),
+                        install::Mode::Portable => format!(
+                            "{}（替换 exe 所在目录后自动重启）",
+                            install::Mode::Portable.label()
+                        ),
+                    };
+                    ui.text(text).text_sm();
+                });
                 if version::IS_DEBUG {
                     let hint = format!(
                         "这是调试构建：更新会装成正式版，调试期间的工程列表留在 config.debug.json（{}）",
@@ -846,10 +895,23 @@ impl TaskDeck {
                                 .text_sm()
                                 .text_color(theme.muted_foreground);
                         }
-                        if release.setup.is_none() {
-                            ui.text("这一版没有提供单文件安装包，请在网页上下载。")
-                                .text_sm()
-                                .text_color(theme.warning);
+                        if release.asset_for(self.install_mode).is_none() {
+                            let text = match self.install_mode {
+                                install::Mode::Installed => {
+                                    "这一版没有提供单文件安装包，请在网页上下载。"
+                                }
+                                install::Mode::Portable => {
+                                    "这一版没有提供绿色 zip，请在网页上下载。"
+                                }
+                            };
+                            ui.text(text).text_sm().text_color(theme.warning);
+                        } else if matches!(self.install_mode, install::Mode::Portable) {
+                            let note = if install::config_beside_exe().is_some() {
+                                "替换时会关闭并重启 TaskDeck；exe 同目录的配置会被保留。"
+                            } else {
+                                "替换时会关闭并重启 TaskDeck；%APPDATA% 里的配置不受影响。"
+                            };
+                            ui.text(note).text_sm().text_color(theme.muted_foreground);
                         }
                     }
                 }
@@ -865,8 +927,12 @@ impl TaskDeck {
                             if !release.page.is_empty() && ui.button("打开下载页").clicked() {
                                 open_page = Some(release.page.clone());
                             }
-                            if let Some(asset) = release.setup.clone() {
-                                if ui.button("下载并安装").primary().clicked() {
+                            if let Some(asset) = release.asset_for(self.install_mode) {
+                                let label = match self.install_mode {
+                                    install::Mode::Installed => "下载并安装",
+                                    install::Mode::Portable => "下载并自动替换",
+                                };
+                                if ui.button(label).primary().clicked() {
                                     download = Some(asset);
                                 }
                             }
@@ -1046,6 +1112,13 @@ impl App for TaskDeck {
         self.console_height = console;
 
         self.dialogs(ui);
+
+        // 便携版已经把手交给替换脚本：先把配置落盘，再让窗口退出，
+        // 脚本等到本 PID 消失就开始覆盖文件。
+        if self.quitting {
+            self.persist();
+            ui.quit();
+        }
 
         if self.running.is_some() {
             ui.request_repaint_after(Duration::from_millis(120));

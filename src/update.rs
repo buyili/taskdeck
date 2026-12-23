@@ -1,18 +1,25 @@
-//! 在线更新：查 GitHub 上的最新 Release，下载 setup.exe，交给 NSIS 安装向导。
+//! 在线更新：查 GitHub 上的最新 Release，按当前安装形态分流。
+//!
+//! - 安装版（NSIS 装的）：下载 `*-setup.exe`，拉起安装向导覆盖安装。
+//! - 便携版（绿色 zip 解压出来的）：下载 `*-x64.zip`，解压后写一个替换脚本，
+//!   自己退出、由脚本等进程结束后覆盖 exe 所在目录，再把新版本拉起来。
+//!   覆盖时排除 `config*.json`，配置不会丢。
 //!
 //! 不引 HTTP 库：Windows 10 1803 起系统自带 `curl.exe`，查接口和下载都走它，
 //! 依赖表里仍然只有 cpui + serde + serde_json，不用为一个 GET 塞进整套 TLS。
+//! 解压同理用系统自带 `tar.exe`（bsdtar，能直接解 zip）。
 //! 子进程一律带 `CREATE_NO_WINDOW`，不会闪黑框。
 //!
 //! 接口地址可以用环境变量 `TASKDECK_UPDATE_API` 覆盖，便于拿别的仓库做联调。
 
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 use std::time::Duration;
 
+use crate::install;
 use crate::version;
 
 /// 最新 Release 接口。只取正式版：草稿与预发布不会出现在 `/latest` 里。
@@ -39,8 +46,20 @@ pub struct Release {
     pub published: String,
     /// Release 说明（Markdown 原文，界面上当纯文本展示）。
     pub notes: String,
-    /// 单文件安装包 `*-setup.exe`。没有它就只能去网页手动下载。
+    /// 单文件安装包 `*-setup.exe`，安装版用。
     pub setup: Option<Asset>,
+    /// 绿色版压缩包 `*-x64.zip`，便携版用。
+    pub portable: Option<Asset>,
+}
+
+impl Release {
+    /// 当前形态该下载哪个资产。
+    pub fn asset_for(&self, mode: install::Mode) -> Option<Asset> {
+        match mode {
+            install::Mode::Installed => self.setup.clone(),
+            install::Mode::Portable => self.portable.clone(),
+        }
+    }
 }
 
 /// 后台线程回传给界面的事件。
@@ -164,6 +183,7 @@ fn release_of(json: &serde_json::Value) -> Result<Release, String> {
         .to_string();
 
     let mut setup = None;
+    let mut portable = None;
     if let Some(assets) = json.get("assets").and_then(|value| value.as_array()) {
         for item in assets {
             let (Some(name), Some(url)) = (
@@ -172,15 +192,23 @@ fn release_of(json: &serde_json::Value) -> Result<Release, String> {
             ) else {
                 continue;
             };
-            if !name.to_ascii_lowercase().ends_with("-setup.exe") {
-                continue;
-            }
-            setup = Some(Asset {
+            let lower = name.to_ascii_lowercase();
+            let asset = Asset {
                 name: name.to_string(),
                 url: url.to_string(),
                 size: item.get("size").and_then(|value| value.as_u64()).unwrap_or(0),
-            });
-            break;
+            };
+            if lower.ends_with("-setup.exe") {
+                // 同名的只取第一个：发布时不会有两份一样名字的
+                if setup.is_none() {
+                    setup = Some(asset);
+                }
+            } else if lower.ends_with(".zip") && lower.contains("-x64") {
+                // 绿色版优先认 -x64.zip，避免把源码压缩包当成更新包
+                if portable.is_none() {
+                    portable = Some(asset);
+                }
+            }
         }
     }
 
@@ -190,6 +218,7 @@ fn release_of(json: &serde_json::Value) -> Result<Release, String> {
         published,
         notes,
         setup,
+        portable,
     })
 }
 
@@ -286,6 +315,134 @@ pub fn run_installer(path: &std::path::Path) -> Result<(), String> {
         .map_err(|error| format!("无法启动安装程序：{error}"))
 }
 
+/// 替换脚本。里面不写任何具体路径，全靠环境变量传，
+/// 这样中文路径不受批处理 codepage 影响。
+/// 排除的配置文件名取自 [`install::CONFIG_FILES`]，避免两处名单不一致。
+fn apply_script() -> String {
+    format!(
+        r#"@echo off
+setlocal
+rem 由 TaskDeck 生成：等主进程退出后覆盖 exe 所在目录，再拉起新版本
+:wait
+tasklist /FI "PID eq %TD_PID%" 2>nul | find "%TD_PID%" >nul
+if not errorlevel 1 (
+  timeout /t 1 /nobreak >nul
+  goto wait
+)
+robocopy "%TD_SRC%" "%TD_TARGET%" /MIR /XF {keep} /R:2 /W:1 >nul
+start "" "%TD_TARGET%\%TD_EXE%"
+"#,
+        keep = install::CONFIG_FILES.join(" ")
+    )
+}
+
+/// 便携版自更新：解压 zip → 写替换脚本 → 拉起脚本，调用方随后应退出进程。
+///
+/// 之所以要脚本：Windows 不允许覆盖正在运行的 exe，必须等本进程退出后再替换。
+pub fn apply_portable(zip: &Path) -> Result<(), String> {
+    let target = install::exe_dir().ok_or("拿不到当前 exe 所在目录")?;
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().to_string()))
+        .ok_or("拿不到当前 exe 文件名")?;
+
+    if !install::writable(&target) {
+        return Err(format!(
+            "{} 没有写权限，没法自动替换。包已下载到 {}，可以手动解压覆盖。",
+            target.display(),
+            zip.display()
+        ));
+    }
+
+    let stem = zip
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "update".to_string());
+    let work = std::env::temp_dir().join(TEMP_DIR).join(format!("apply-{stem}"));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|error| format!("创建解压目录失败：{error}"))?;
+
+    // Windows 10 1803+ 自带 bsdtar，能直接解 zip，不用引压缩库
+    let mut tar = Command::new("tar");
+    tar.arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(&work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    install::no_window(&mut tar);
+    let output = tar
+        .output()
+        .map_err(|error| format!("无法调用 tar.exe 解压：{error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("解压失败：{detail}"));
+    }
+
+    let source = find_exe_root(&work, &exe_name).ok_or_else(|| {
+        format!(
+            "解压出来的包里没找到 {exe_name}（zip 结构不对？），目录：{}",
+            work.display()
+        )
+    })?;
+
+    let script = std::env::temp_dir().join(TEMP_DIR).join("apply-update.cmd");
+    std::fs::write(&script, apply_script()).map_err(|error| format!("写替换脚本失败：{error}"))?;
+
+    let mut command = Command::new("cmd");
+    command
+        .arg("/c")
+        .arg(&script)
+        .env("TD_PID", std::process::id().to_string())
+        .env("TD_SRC", &source)
+        .env("TD_TARGET", &target)
+        .env("TD_EXE", &exe_name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    install::no_window(&mut command);
+    command
+        .spawn()
+        .map_err(|error| format!("启动替换脚本失败：{error}"))?;
+    Ok(())
+}
+
+/// 在解压目录里找 exe 所在的那一层：pack.ps1 打的 zip 是平铺的，
+/// 但别人手工打包可能套一层文件夹，这里两种都兼容。
+fn find_exe_root(dir: &Path, exe_name: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, exe_name: &str, depth: usize) -> Option<PathBuf> {
+        if dir.join(exe_name).is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if depth == 0 {
+            return None;
+        }
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = walk(&path, exe_name, depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    walk(dir, exe_name, 3)
+}
+
+/// 打开文件所在的文件夹，便携版替换失败时用来兜底。
+pub fn reveal(path: &Path) -> Result<(), String> {
+    let folder = path.parent().unwrap_or(path);
+    let mut command = Command::new("explorer");
+    command.arg(folder);
+    install::no_window(&mut command);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开文件夹：{error}"))
+}
+
 /// 用默认浏览器打开 Release 页面。
 pub fn open_page(url: &str) -> Result<(), String> {
     let mut command = Command::new("cmd");
@@ -345,9 +502,18 @@ mod tests {
         assert_eq!(release.version, "0.3.0");
         assert_eq!(release.published, "2026-12-24");
         assert!(release.notes.contains("第二行"));
-        let asset = release.setup.expect("应挑出 setup.exe");
+        let asset = release.setup.clone().expect("应挑出 setup.exe");
         assert_eq!(asset.name, "TaskDeck-0.3.0-x64-setup.exe");
         assert_eq!(asset.size, 2048);
+        // 两种形态各取各的资产
+        assert_eq!(
+            release.asset_for(install::Mode::Installed).map(|a| a.name).as_deref(),
+            Some("TaskDeck-0.3.0-x64-setup.exe")
+        );
+        assert_eq!(
+            release.asset_for(install::Mode::Portable).map(|a| a.name).as_deref(),
+            Some("TaskDeck-0.3.0-x64.zip")
+        );
         assert!(is_newer(version::VERSION, &release.version) || version::VERSION == "0.3.0");
     }
 
@@ -358,12 +524,58 @@ mod tests {
         let release = release_of(&json).unwrap();
         assert_eq!(release.version, "0.2.0");
         assert!(release.setup.is_none());
+        assert!(release.portable.is_none());
+        assert!(release.asset_for(install::Mode::Portable).is_none());
         assert!(!is_newer(version::VERSION, &release.version) || version::VERSION == "0.2.0");
+    }
+
+    #[test]
+    fn zip_asset_ignores_source_archives() {
+        // 只有 -x64.zip 才算绿色版更新包，源码包的 zip 不能被当成更新包
+        let body = r#"{
+            "tag_name": "v1.0.0",
+            "assets": [
+                {"name": "taskdeck-1.0.0-source.zip", "browser_download_url": "https://example.com/src.zip", "size": 5},
+                {"name": "TaskDeck-1.0.0-x64.zip", "browser_download_url": "https://example.com/app.zip", "size": 7}
+            ]
+        }"#;
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        let release = release_of(&json).unwrap();
+        let asset = release.portable.expect("应挑出绿色版 zip");
+        assert_eq!(asset.name, "TaskDeck-1.0.0-x64.zip");
+        assert!(release.setup.is_none());
+    }
+
+    #[test]
+    fn apply_script_keeps_config_and_uses_env() {
+        // 替换脚本不能写死路径（中文路径会乱码），并且要排除配置文件
+        let script = apply_script();
+        assert!(!script.contains("D:\\"));
+        assert!(script.contains("%TD_SRC%"));
+        assert!(script.contains("%TD_TARGET%"));
+        assert!(script.contains("/XF config.json config.debug.json"));
+        assert!(script.contains("tasklist"));
     }
 
     #[test]
     fn reject_release_without_tag() {
         let json: serde_json::Value = serde_json::from_str(r#"{"html_url": "x"}"#).unwrap();
         assert!(release_of(&json).is_err());
+    }
+
+    #[test]
+    fn find_exe_root_handles_flat_and_nested() {
+        let base = std::env::temp_dir().join("taskdeck-find-root-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("nested/inner")).unwrap();
+        std::fs::write(base.join("nested/inner/taskdeck.exe"), b"x").unwrap();
+        assert_eq!(
+            find_exe_root(&base, "taskdeck.exe").unwrap(),
+            base.join("nested/inner")
+        );
+        std::fs::write(base.join("taskdeck.exe"), b"x").unwrap();
+        assert_eq!(find_exe_root(&base, "taskdeck.exe").unwrap(), base);
+        assert!(find_exe_root(&base, "missing.exe").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

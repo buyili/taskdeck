@@ -1,10 +1,14 @@
-//! 配置持久化：`%APPDATA%\TaskDeck\config.json`。
+//! 配置持久化：默认 `%APPDATA%\TaskDeck\config.json`。
 //! Debug 构建写 `config.debug.json`，调试期间的工程列表不会污染正式版配置。
+//!
+//! exe 同目录放了 `.portable` 的绿色版，把配置放在 exe 旁边（真·绿色软件）；
+//! 更新替换文件时 `update.rs` 的脚本会排除这些 `config*.json`，配置不会被覆盖。
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::install;
 use crate::version;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +62,10 @@ impl Default for Saved {
 }
 
 pub fn dir() -> PathBuf {
+    // 显式绿色版：配置跟着 exe 走
+    if let Some(portable) = install::config_beside_exe() {
+        return portable;
+    }
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))

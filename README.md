@@ -38,7 +38,8 @@ TaskDeck/
     ├── runner.rs    子进程启动、输出回传、进程树中止
     ├── store.rs     配置持久化
     ├── version.rs   版本号 / 构建类型 / 配置文件名（单一来源）
-    └── update.rs    查 GitHub Release、下载安装包、拉起安装向导
+    ├── install.rs   安装版 / 便携版判定、配置落点、可写性探测
+    └── update.rs    查 GitHub Release、下载资产、setup 安装或便携版自替换
 ```
 
 ## 版本与构建类型
@@ -47,8 +48,8 @@ TaskDeck/
 
 | 信息 | Release 构建 | Debug 构建（`cargo build` / `cargo run`） |
 | --- | --- | --- |
-| 窗口标题 | `TaskDeck 0.2.0 — 任务台` | `TaskDeck 0.2.0 [Debug] — 任务台` |
-| 顶栏标签 | `v0.2.0 · Release`（灰） | `v0.2.0 · Debug`（橙） |
+| 窗口标题 | `TaskDeck 0.3.0 — 任务台` | `TaskDeck 0.3.0 [Debug] — 任务台` |
+| 顶栏标签 | `v0.3.0 · Release`（灰） | `v0.3.0 · Debug`（橙） |
 | 配置文件 | `%APPDATA%\TaskDeck\config.json` | `%APPDATA%\TaskDeck\config.debug.json` |
 
 两个通道各用各的工程列表，调试时改坏不影响正式那份；更新弹窗在 Debug 下会额外提示这一差异。
@@ -58,8 +59,31 @@ TaskDeck/
 顶栏「检查更新」→ 请求 `https://api.github.com/repos/buyili/taskdeck/releases/latest`，比对 `tag_name` 与本机版本：
 
 - 已是最新：显示远端版本号
-- 有新版本：显示版本、发布日期、Release 说明，可「打开下载页」或「下载并安装」
-- 下载并安装：`curl.exe` 把 `*-setup.exe` 落到 `%TEMP%\TaskDeck-update\`，校验字节数后交互式拉起 NSIS 向导（不用 `/S`，让用户自己点）
+- 有新版本：显示版本、发布日期、Release 说明，可「打开下载页」或「下载并自动更新」
+- **安装版**（NSIS 装的，注册表 `HKLM\Software\TaskDeck\InstallDir` 与 exe 目录一致）：`curl.exe` 把 `*-setup.exe` 落到 `%TEMP%\TaskDeck-update\`，校验字节数后交互式拉起 NSIS 向导（不用 `/S`，让用户自己点）
+- **便携版**（绿色 zip 解压出来的，注册表对不上）：下 `*-x64.zip` → 系统自带 `tar.exe` 解压 → 写一个替换脚本 → 本进程退出，脚本等 PID 消失后用 `robocopy /MIR` 覆盖 exe 所在目录并重新拉起新版本
+
+便携版替换的几条硬性保证：
+
+| 事项 | 做法 |
+| --- | --- |
+| 不能覆盖运行中的 exe | 脚本轮询 PID，等本进程完全退出再动手 |
+| 配置不能丢 | `robocopy /MIR /XF config.json config.debug.json`，配置文件排除在同步之外 |
+| 中文路径不乱码 | 脚本里不写任何具体路径，全部靠环境变量 `TD_SRC` / `TD_TARGET` / `TD_EXE` 传入 |
+| 没写权限时 | 提前探测目录可写性，失败就提示并打开包所在文件夹，不硬来 |
+| 正在跑构建任务 | 拒绝开始更新，等任务结束 |
+
+安装形态在「检查更新」弹窗里直接标出来（`安装版 / 便携版`），按钮文字也随形态变化。判定逻辑在 `src/install.rs`，分不清时按便携版处理。
+
+### 让绿色版把配置放在自己旁边
+
+默认两条通道都用 `%APPDATA%\TaskDeck`。想让绿色版真正“绿色”（配置跟着 exe 走，可放 U 盘），在 exe 同目录放一个空的 `.portable` 文件即可：
+
+```powershell
+New-Item -ItemType File .\taskdeck.exe的目录\.portable
+```
+
+此时配置文件变成 exe 同目录的 `config.json`，更新替换时脚本会跳过它，工程列表不会因为更新被重置。
 
 更新源可用环境变量临时覆盖，便于本地联调：
 
@@ -124,7 +148,7 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 - 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
 - 构建类型区分：标题与顶栏标注 Debug/Release，两套配置文件互不干扰
 - 版本显示：顶栏常驻 `v<版本> · <通道>`
-- 在线更新：查 GitHub 最新 Release、版本比对、下载 setup.exe、拉起安装向导；支持 `TASKDECK_UPDATE_API` 覆盖源
+- 在线更新：查 GitHub 最新 Release、版本比对；安装版走 setup.exe，便携版下载 zip 后自动替换自己并重启，替换时排除配置文件
 
 ## 待办
 
