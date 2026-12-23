@@ -37,7 +37,11 @@ pub struct Module {
 #[derive(Debug, Clone)]
 pub struct Project {
     pub id: String,
+    /// 用户添加的目录，界面显示与去重都用它。
     pub path: PathBuf,
+    /// 实际执行构建的目录。仓库根自己不像工程、特征都在子目录里时（如
+    /// `NotifyBridge\AndroidApp`），这里会指向子目录；平常与 `path` 相同。
+    pub build_root: PathBuf,
     pub display_name: String,
     pub kind: ProjectKind,
     pub modules: Vec<Module>,
@@ -48,6 +52,17 @@ pub struct Project {
 }
 
 impl Project {
+    /// 构建根与添加路径不一致时，返回子目录名（用于界面提示）。
+    pub fn nested_hint(&self) -> Option<String> {
+        if self.build_root == self.path {
+            return None;
+        }
+        self.build_root
+            .strip_prefix(&self.path)
+            .ok()
+            .map(|rest| rest.display().to_string())
+            .or_else(|| Some(self.build_root.display().to_string()))
+    }
     /// 当前模块是否可安装；非 Android 工程返回 false。
     pub fn module_installable(&self) -> bool {
         match &self.module {

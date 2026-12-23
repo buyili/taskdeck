@@ -25,11 +25,11 @@ pub struct EnvReport {
 impl EnvReport {
     pub fn check(project: &Project) -> Self {
         let mut report = EnvReport {
-            wrapper: wrapper_path(&project.path),
+            wrapper: wrapper_path(&project.build_root),
             java: which("java"),
             flutter: which("flutter"),
             adb: which("adb"),
-            android_sdk: android_sdk(&project.path),
+            android_sdk: android_sdk(&project.build_root),
             note: String::new(),
         };
         if project.kind == ProjectKind::Flutter && report.flutter.is_none() {

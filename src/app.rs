@@ -236,7 +236,7 @@ impl TaskDeck {
         }
         let invocation = model::invocation(project, action);
         let command = invocation.display();
-        let cwd = project.path.clone();
+        let cwd = project.build_root.clone();
         let id = project.id.clone();
         match runner::start(&invocation.program, &invocation.args, &cwd) {
             Ok((pid, rx)) => {
@@ -637,6 +637,12 @@ impl TaskDeck {
                 ui.text(project.path.display().to_string())
                     .text_sm()
                     .text_color(theme.muted_foreground);
+
+                if let Some(nested) = project.nested_hint() {
+                    ui.text(format!("构建根 {}", nested))
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                }
 
                 if project.modules.len() > 1 {
                     ui.text("目标模块").text_sm().text_color(theme.muted_foreground);
@@ -1145,6 +1151,7 @@ fn build_project(path: PathBuf, name: String, module: Option<String>) -> Project
     Project {
         id: path.display().to_string().to_lowercase(),
         path,
+        build_root: detect.root,
         display_name,
         kind: detect.kind,
         modules: detect.modules,
