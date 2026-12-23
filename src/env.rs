@@ -136,6 +136,102 @@ fn dotnet_sdk(dotnet: Option<&std::path::Path>) -> Option<PathBuf> {    let mut 
     roots.iter().find_map(|root| sdk_dir_in(root))
 }
 
+/// 机器上找到的一个 `dotnet.exe`：路径、它在哪被发现的、旁边有没有 SDK。
+#[derive(Debug, Clone)]
+pub struct DotnetCandidate {
+    pub exe: PathBuf,
+    pub source: &'static str,
+    pub sdk: Option<PathBuf>,
+    /// `sdk\` 下的版本目录名，升序。
+    pub versions: Vec<String>,
+}
+
+impl DotnetCandidate {
+    pub fn has_sdk(&self) -> bool {
+        self.sdk.is_some()
+    }
+
+    pub fn sdk_label(&self) -> String {
+        if self.sdk.is_none() {
+            return "只有运行时".to_string();
+        }
+        if self.versions.is_empty() {
+            return "SDK".to_string();
+        }
+        format!("SDK {}", self.versions.join(" / "))
+    }
+}
+
+/// 把机器上的 dotnet 都找出来：PATH 里每个目录 + 几个常见安装位置。
+/// 纯文件系统，不起子进程。装了 SDK 的排前面。
+pub fn dotnet_candidates() -> Vec<DotnetCandidate> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<DotnetCandidate> = Vec::new();
+    let mut consider = |exe: PathBuf, source: &'static str| {
+        if !exe.is_file() {
+            return;
+        }
+        let key = exe.to_string_lossy().to_lowercase();
+        if seen.iter().any(|item| item == &key) {
+            return;
+        }
+        seen.push(key);
+        out.push(candidate_at(exe, source));
+    };
+
+    for dir in search_dirs() {
+        consider(dir.join("dotnet.exe"), "PATH");
+    }
+    // 官方安装器写环境变量；用户级安装落在 LOCALAPPDATA。
+    let known: [(&str, &str, &str); 5] = [
+        ("ProgramFiles", "dotnet", "Program Files"),
+        ("ProgramFiles(x86)", "dotnet", "Program Files (x86)"),
+        ("LOCALAPPDATA", "Microsoft\\dotnet", "用户目录"),
+        ("DOTNET_ROOT", "", "DOTNET_ROOT"),
+        ("DOTNET_ROOT(x86)", "", "DOTNET_ROOT (x86)"),
+    ];
+    for (var, sub, label) in known {
+        let Some(base) = std::env::var_os(var) else {
+            continue;
+        };
+        let mut dir = PathBuf::from(base);
+        if !sub.is_empty() {
+            dir = dir.join(sub);
+        }
+        consider(dir.join("dotnet.exe"), label);
+    }
+
+    out.sort_by_key(|item| !item.has_sdk());
+    out
+}
+
+/// 单个候选的探测结果（单独拎出来方便单测）。
+fn candidate_at(exe: PathBuf, source: &'static str) -> DotnetCandidate {
+    let sdk = sdk_dir_in(exe.parent().unwrap_or_else(|| Path::new(".")));
+    let versions = sdk
+        .as_ref()
+        .map(|dir| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                        .map(|entry| entry.file_name().to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        })
+        .unwrap_or_default();
+    DotnetCandidate {
+        exe,
+        source,
+        sdk,
+        versions,
+    }
+}
+
 /// 解析要用的 `dotnet.exe` 和它旁边的 SDK：用户指定优先，否则扫 PATH。
 pub fn probe_dotnet(dotnet_override: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
     let dotnet = match dotnet_override {
@@ -356,6 +452,28 @@ mod tests {
         let second = which("where");
         assert_eq!(first, second);
         assert!(first.as_ref().map(|p| p.is_file()).unwrap_or(true));
+    }
+
+    #[test]
+    fn candidate_reports_sdk_and_versions() {
+        let root = scratch("candidate");
+        let exe = root.join("dotnet.exe");
+        std::fs::write(&exe, b"x").unwrap();
+
+        let bare = candidate_at(exe.clone(), "PATH");
+        assert!(!bare.has_sdk());
+        assert_eq!(bare.sdk_label(), "只有运行时");
+
+        std::fs::create_dir_all(root.join("sdk").join("9.0.200")).unwrap();
+        std::fs::create_dir_all(root.join("sdk").join("8.0.100")).unwrap();
+        let full = candidate_at(exe, "PATH");
+        assert!(full.has_sdk());
+        assert_eq!(
+            full.versions,
+            vec!["8.0.100".to_string(), "9.0.200".to_string()]
+        );
+        assert_eq!(full.sdk_label(), "SDK 8.0.100 / 9.0.200");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

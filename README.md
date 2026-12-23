@@ -141,6 +141,7 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 - 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行 / 编译 APK / 编译 AAB）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release），Library 模块自动隐藏安装类按钮
 - 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB、.NET SDK，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫。.NET 只看 `dotnet` 同根目录下有没有 `sdk\<版本>`，只有运行时（`shared\`）时按钮置灰并说明
 - 设置：顶栏「设置」里可以手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「自动查找」改回按 PATH 找。路径存在 `dotnet_path` 里，跟着配置文件走
+- dotnet 候选列表：设置页直接列出环境里所有能找到的 `dotnet.exe`——`PATH` 的每个目录，加上 `Program Files`、`Program Files (x86)`、`%LOCALAPPDATA%\Microsoft\dotnet`、`DOTNET_ROOT`、`DOTNET_ROOT(x86)`。每条标出来源、SDK 版本（或多个版本）或「只有运行时」，有 SDK 的排前面，当前在用的标「当前」；点一下即切换，另有「重新扫描」。同一台机器上装了多个 .NET（比如用户目录下的 `~\.dotnet` 与 `C:\Program Files\dotnet`）时，不必知道路径也能挑到带 SDK 的那个
 - 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`、`dotnet build|publish|clean …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
 - 单工程互斥：同一工程同一时间只跑一个任务，其他工程不受影响
 - 中止：`taskkill /T /F` 结束整棵进程树
@@ -155,6 +156,5 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 
 - GBK 输出兜底（目前按 UTF-8 有损解码，中文 Windows 下 Gradle 的中文提示可能乱码）
 - 自定义命令面板与任务历史
-- 环境路径手动指定（设置页）
 - 产物路径解析与「打开所在文件夹」
 - 任务日志落盘与导出

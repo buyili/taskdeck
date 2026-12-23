@@ -90,6 +90,8 @@ pub struct TaskDeck {
     /// 手动指定的 `dotnet.exe`；None 表示按 PATH 查找。
     dotnet_path: Option<PathBuf>,
     settings_open: bool,
+    /// 打开设置时扫一遍机器上的 dotnet，列表存下来给界面用。
+    dotnet_candidates: Vec<env::DotnetCandidate>,
 }
 
 impl TaskDeck {
@@ -118,6 +120,7 @@ impl TaskDeck {
             quitting: false,
             dotnet_path: saved.dotnet_path.as_deref().map(PathBuf::from),
             settings_open: false,
+            dotnet_candidates: Vec::new(),
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
@@ -1037,6 +1040,8 @@ impl TaskDeck {
         let mut close = false;
         let mut pick = false;
         let mut reset = false;
+        let mut rescan = false;
+        let mut choose: Option<PathBuf> = None;
 
         let _ = ui.dialog("settings").title("设置").children(|ui| {
             ui.column().w(460.0).gap(9).children(|ui| {
@@ -1065,9 +1070,65 @@ impl TaskDeck {
                         .text_sm()
                         .text_color(theme.warning),
                 };
-                ui.text("换一台机器或换了安装位置时，在这里挑对应目录下的 dotnet.exe。")
-                    .text_sm()
-                    .text_color(theme.muted_foreground);
+
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(format!("检测到的 dotnet（{}）", self.dotnet_candidates.len()))
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                    ui.spacer();
+                    if ui.button("重新扫描").small().clicked() {
+                        rescan = true;
+                    }
+                });
+
+                if self.dotnet_candidates.is_empty() {
+                    ui.text("PATH 和常见安装目录里都没有 dotnet.exe")
+                        .text_sm()
+                        .text_color(theme.danger);
+                }
+                for candidate in &self.dotnet_candidates {
+                    let current = resolved.as_deref() == Some(candidate.exe.as_path());
+                    let background = if current {
+                        theme.background.mix(theme.accent, 0.14)
+                    } else {
+                        theme.background
+                    };
+                    let sdk_color = if candidate.has_sdk() {
+                        theme.muted_foreground
+                    } else {
+                        theme.warning
+                    };
+                    let sdk_label = candidate.sdk_label();
+                    let source = candidate.source;
+                    let exe = candidate.exe.clone();
+                    let (_, response) = ui
+                        .container(
+                            Style::column()
+                                .w_fill()
+                                .p(6)
+                                .gap(3)
+                                .rounded(6)
+                                .bg(background),
+                        )
+                        .hover(|style| style.bg(theme.muted))
+                        .children_with_response(|ui| {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.text(source).text_sm().text_color(theme.muted_foreground);
+                                ui.spacer();
+                                ui.text(sdk_label.clone()).text_sm().text_color(sdk_color);
+                                if current {
+                                    ui.text("当前").text_sm().text_color(theme.accent);
+                                }
+                            });
+                            ui.text(exe.display().to_string())
+                                .text_sm()
+                                .truncate()
+                                .text_color(theme.foreground);
+                        });
+                    if response.clicked() {
+                        choose = Some(exe);
+                    }
+                }
 
                 ui.row().w_fill().gap(8).children(|ui| {
                     if ui.button("选 dotnet.exe…").small().primary().clicked() {
@@ -1089,6 +1150,16 @@ impl TaskDeck {
             });
         });
 
+        if rescan {
+            self.dotnet_candidates = env::dotnet_candidates();
+            self.status_line = format!("已扫描到 {} 个 dotnet", self.dotnet_candidates.len());
+        }
+        if let Some(path) = choose {
+            self.dotnet_path = Some(path.clone());
+            self.persist();
+            self.refresh_all_env();
+            self.status_line = format!("dotnet 已设为 {}", path.display());
+        }
         if pick {
             ui.show_file_dialog(
                 "dotnet",
@@ -1131,6 +1202,7 @@ impl TaskDeck {
         }
         if self.settings_open {
             self.settings_open = false;
+            self.dotnet_candidates = env::dotnet_candidates();
             ui.open_dialog("settings");
         }
 
