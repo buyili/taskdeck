@@ -808,7 +808,8 @@ impl TaskDeck {
         let container = project.is_container();
         let child_count = project.child_count;
         let icon = if container {
-            self.icons.folder().cloned()
+            // 开合状态由文件夹图标本身表达：合上 / 盖子翘起
+            self.icons.folder(!row.toggle.unwrap_or(false)).cloned()
         } else {
             self.icons.get(project.kind).cloned()
         };
@@ -834,19 +835,8 @@ impl TaskDeck {
             .hover(|style| style.bg(theme.muted))
             .children_with_response(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    // 箭头只作指示：行内再嵌一个可点区域会被整行响应吃掉，
-                    // 折叠改成「点容器行本身」来切换。
-                    match row.toggle {
-                        Some(collapsed) => {
-                            ui.text(if collapsed { "▸" } else { "▾" })
-                                .text_sm()
-                                .text_color(theme.muted_foreground);
-                        }
-                        None => {
-                            ui.container(Style::row().w(12.0).h(16.0))
-                                .children(|_| {});
-                        }
-                    }
+                    // 折叠不再画箭头，用文件夹图标本身表示开合；行内再嵌一个可点区域
+                    // 会被整行响应吃掉，所以折叠改成「点容器行本身」来切换。
                     match &icon {
                         Some(bitmap) => {
                             ui.image(bitmap).size(18.0, 18.0).alt(kind_label);
@@ -918,7 +908,8 @@ impl TaskDeck {
         };
         let container = project.is_container();
         let kind_icon = if container {
-            self.icons.folder().cloned()
+            // 详情区本身就代表「进到这个分组里」，用翘起盖子的那张
+            self.icons.folder(true).cloned()
         } else {
             self.icons.get(project.kind).cloned()
         };
