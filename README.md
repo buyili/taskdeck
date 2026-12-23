@@ -140,6 +140,7 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 - 多模块 Android：解析 settings.gradle 的 include，按 `com.android.application` 标记可安装模块，界面可切换目标模块
 - 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行 / 编译 APK / 编译 AAB）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release），Library 模块自动隐藏安装类按钮
 - 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB、.NET SDK，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫。.NET 只看 `dotnet` 同根目录下有没有 `sdk\<版本>`，只有运行时（`shared\`）时按钮置灰并说明
+- 设置：顶栏「设置」里可以手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「自动查找」改回按 PATH 找。路径存在 `dotnet_path` 里，跟着配置文件走
 - 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`、`dotnet build|publish|clean …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
 - 单工程互斥：同一工程同一时间只跑一个任务，其他工程不受影响
 - 中止：`taskkill /T /F` 结束整棵进程树

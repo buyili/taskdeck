@@ -34,6 +34,9 @@ pub struct Saved {
     /// None 跟随系统，Some(true) 深色。
     #[serde(default)]
     pub dark: Option<bool>,
+    /// 手动指定的 `dotnet.exe` 路径。None 表示按 PATH 查找。
+    #[serde(default)]
+    pub dotnet_path: Option<String>,
 }
 
 fn version() -> u32 {
@@ -57,6 +60,7 @@ impl Default for Saved {
             console_height: default_console(),
             selected: None,
             dark: None,
+            dotnet_path: None,
         }
     }
 }

@@ -27,15 +27,16 @@ pub struct EnvReport {
 }
 
 impl EnvReport {
-    pub fn check(project: &Project) -> Self {
-        let dotnet = which("dotnet");
+    /// `dotnet_override` 是用户在设置里手动挑的 `dotnet.exe`；为空时按 PATH 找。
+    pub fn check(project: &Project, dotnet_override: Option<&Path>) -> Self {
+        let (dotnet, dotnet_sdk) = probe_dotnet(dotnet_override);
         let mut report = EnvReport {
             wrapper: wrapper_path(&project.build_root),
             java: which("java"),
             flutter: which("flutter"),
             adb: which("adb"),
             android_sdk: android_sdk(&project.build_root),
-            dotnet_sdk: dotnet_sdk(dotnet.as_deref()),
+            dotnet_sdk,
             dotnet,
             note: String::new(),
         };
@@ -122,8 +123,7 @@ fn android_sdk(root: &std::path::Path) -> Option<PathBuf> {
 
 /// `dotnet` 根目录下的 `sdk\` 有版本子目录，才算装了 SDK。
 /// 只看文件系统，不起进程（`dotnet --list-sdks` 会闪控制台）。
-fn dotnet_sdk(dotnet: Option<&std::path::Path>) -> Option<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
+fn dotnet_sdk(dotnet: Option<&std::path::Path>) -> Option<PathBuf> {    let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(dir) = dotnet.and_then(|exe| exe.parent()) {
         roots.push(dir.to_path_buf());
     }
@@ -134,6 +134,16 @@ fn dotnet_sdk(dotnet: Option<&std::path::Path>) -> Option<PathBuf> {
         roots.push(PathBuf::from(program_files).join("dotnet"));
     }
     roots.iter().find_map(|root| sdk_dir_in(root))
+}
+
+/// 解析要用的 `dotnet.exe` 和它旁边的 SDK：用户指定优先，否则扫 PATH。
+pub fn probe_dotnet(dotnet_override: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let dotnet = match dotnet_override {
+        Some(path) if path.is_file() => Some(path.to_path_buf()),
+        _ => which("dotnet"),
+    };
+    let sdk = dotnet_sdk(dotnet.as_deref());
+    (dotnet, sdk)
 }
 
 /// 单一根目录的判定：`<root>\sdk\<版本>` 至少有一个目录。
@@ -212,11 +222,31 @@ fn find_in(name: &str, dirs: &[PathBuf], exts: &[String]) -> Option<PathBuf> {
         for candidate in &candidates {
             let full = dir.join(candidate);
             if full.is_file() {
-                return Some(full);
+                return Some(real_name(full));
             }
         }
     }
     None
+}
+
+/// 用磁盘上的真实文件名替换候选名：PATHEXT 里是 `.EXE`，磁盘上多半写 `dotnet.exe`，
+/// 直接拼出来的路径虽然能用，但显示给用户看很别扭。
+fn real_name(full: PathBuf) -> PathBuf {
+    let Some(parent) = full.parent() else {
+        return full;
+    };
+    let wanted = full
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().to_lowercase() == wanted {
+                return parent.join(entry.file_name());
+            }
+        }
+    }
+    full
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -274,6 +304,13 @@ mod tests {
             find_in("flutter", &dirs, &pathext()),
             &dir.join("flutter.bat")
         ));
+        // 返回的名字用磁盘上的真实大小写，不是 PATHEXT 里的 `.EXE`
+        assert_eq!(
+            find_in("adb", &dirs, &pathext())
+                .and_then(|path| path.file_name().map(|name| name.to_string_lossy().to_string()))
+                .as_deref(),
+            Some("adb.exe")
+        );
         assert_eq!(find_in("java", &dirs, &pathext()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -319,6 +356,27 @@ mod tests {
         let second = which("where");
         assert_eq!(first, second);
         assert!(first.as_ref().map(|p| p.is_file()).unwrap_or(true));
+    }
+
+    #[test]
+    fn probe_dotnet_prefers_the_chosen_exe() {
+        let root = scratch("dotnet-probe");
+        std::fs::create_dir_all(root.join("sdk").join("8.0.100")).unwrap();
+        let exe = root.join("dotnet.exe");
+        std::fs::write(&exe, b"x").unwrap();
+
+        let (dotnet, sdk) = probe_dotnet(Some(&exe));
+        assert!(same(dotnet, &exe));
+        assert!(same(sdk, &root.join("sdk")));
+
+        // 指定的文件不存在时退回 PATH，不会把无效路径带进命令
+        let missing = root.join("nope.exe");
+        let (fallback, _) = probe_dotnet(Some(&missing));
+        assert!(
+            fallback.as_deref() != Some(missing.as_path()),
+            "无效路径不该被采用"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

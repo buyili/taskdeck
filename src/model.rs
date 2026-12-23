@@ -1,6 +1,6 @@
 //! 数据模型：工程、模块、任务动作。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 识别出的工程类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +225,8 @@ impl Invocation {
 }
 
 /// 把动作翻译成命令。Windows 上批处理入口统一走 `cmd /c`。
-pub fn invocation(project: &Project, action: TaskAction) -> Invocation {
+/// `dotnet` 为空时用 PATH 上的 `dotnet`（设置里手动挑的路径由调用方传入）。
+pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Path>) -> Invocation {
     let windows = cfg!(windows);
     match action {
         TaskAction::GradleClean
@@ -282,7 +283,9 @@ pub fn invocation(project: &Project, action: TaskAction) -> Invocation {
             }
             // dotnet 是 exe，不用 cmd 包一层；进程创建时隐藏控制台窗口。
             Invocation {
-                program: "dotnet".to_string(),
+                program: dotnet
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "dotnet".to_string()),
                 args,
             }
         }
@@ -333,15 +336,15 @@ mod tests {
     fn dotnet_build_carries_entry_and_configuration() {
         let demo = project(ProjectKind::DotNet, Some("App.csproj"));
         assert_eq!(
-            invocation(&demo, TaskAction::DotnetBuildDebug).display(),
+            invocation_with(&demo, TaskAction::DotnetBuildDebug, None).display(),
             "dotnet build App.csproj -c Debug"
         );
         assert_eq!(
-            invocation(&demo, TaskAction::DotnetPublish).display(),
+            invocation_with(&demo, TaskAction::DotnetPublish, None).display(),
             "dotnet publish App.csproj -c Release"
         );
         assert_eq!(
-            invocation(&demo, TaskAction::DotnetClean).display(),
+            invocation_with(&demo, TaskAction::DotnetClean, None).display(),
             "dotnet clean App.csproj"
         );
     }
@@ -358,8 +361,25 @@ mod tests {
     fn dotnet_without_entry_still_builds() {
         let demo = project(ProjectKind::DotNet, None);
         assert_eq!(
-            invocation(&demo, TaskAction::DotnetBuildRelease).display(),
+            invocation_with(&demo, TaskAction::DotnetBuildRelease, None).display(),
             "dotnet build -c Release"
+        );
+    }
+
+    #[test]
+    fn custom_dotnet_path_is_used_verbatim() {
+        let demo = project(ProjectKind::DotNet, Some("App.csproj"));
+        let custom = Path::new("D:\\SDK\\dotnet.exe");
+        assert_eq!(
+            invocation_with(&demo, TaskAction::DotnetBuildDebug, Some(custom)).display(),
+            "D:\\SDK\\dotnet.exe build App.csproj -c Debug"
+        );
+        // 其它类型不受影响，仍走各自的入口
+        let android = project(ProjectKind::Android, None);
+        assert!(
+            !invocation_with(&android, TaskAction::GradleDebug, Some(custom))
+                .program
+                .contains("SDK")
         );
     }
 }

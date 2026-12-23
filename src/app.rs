@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, Shortcut, Style, Ui};
 
 use crate::detector;
-use crate::env::EnvReport;
+use crate::env::{self, EnvReport};
 use crate::install;
 use crate::model::{self, Project, ProjectKind, TaskAction};
 use crate::runner::{self, RunEvent};
@@ -87,6 +87,9 @@ pub struct TaskDeck {
     install_mode: install::Mode,
     /// 便携版替换脚本已交接，下一帧退出进程让脚本接管。
     quitting: bool,
+    /// 手动指定的 `dotnet.exe`；None 表示按 PATH 查找。
+    dotnet_path: Option<PathBuf>,
+    settings_open: bool,
 }
 
 impl TaskDeck {
@@ -113,12 +116,14 @@ impl TaskDeck {
             update_open: false,
             install_mode: install::mode(),
             quitting: false,
+            dotnet_path: saved.dotnet_path.as_deref().map(PathBuf::from),
+            settings_open: false,
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
             let project = build_project(path, record.name, record.module);
             if project.kind.is_known() {
-                let report = EnvReport::check(&project);
+                let report = EnvReport::check(&project, app.dotnet_path.as_deref());
                 app.env.insert(project.id.clone(), report);
             }
             if saved.selected.as_deref() == Some(project.id.as_str()) {
@@ -136,7 +141,7 @@ impl TaskDeck {
             return;
         };
         let project = build_project(old.path.clone(), old.display_name.clone(), old.module.clone());
-        let report = EnvReport::check(&project);
+        let report = EnvReport::check(&project, self.dotnet_path.as_deref());
         self.env.insert(project.id.clone(), report);
         self.projects[index] = project;
     }
@@ -154,7 +159,7 @@ impl TaskDeck {
         let known = project.kind.is_known();
         let label = project.display_name.clone();
         let kind = project.kind;
-        let report = EnvReport::check(&project);
+        let report = EnvReport::check(&project, self.dotnet_path.as_deref());
         self.env.insert(project.id.clone(), report);
         self.projects.push(project);
         self.selected = Some(self.projects.len() - 1);
@@ -203,8 +208,24 @@ impl TaskDeck {
                 .and_then(|i| self.projects.get(i))
                 .map(|p| p.id.clone()),
             dark: self.dark,
+            dotnet_path: self
+                .dotnet_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
         };
         store::save(&saved);
+    }
+
+    /// 换了 dotnet 之后，把所有已知工程的环境重新检测一遍。
+    fn refresh_all_env(&mut self) {
+        for index in 0..self.projects.len() {
+            let project = &self.projects[index];
+            if !project.kind.is_known() {
+                continue;
+            }
+            let report = EnvReport::check(project, self.dotnet_path.as_deref());
+            self.env.insert(project.id.clone(), report);
+        }
     }
 
     fn push_log(&mut self, tone: Tone, text: impl Into<String>) {
@@ -234,7 +255,7 @@ impl TaskDeck {
                 return;
             }
         }
-        let invocation = model::invocation(project, action);
+        let invocation = model::invocation_with(project, action, self.dotnet_path.as_deref());
         let command = invocation.display();
         let cwd = project.build_root.clone();
         let id = project.id.clone();
@@ -486,6 +507,9 @@ impl TaskDeck {
                     };
                     self.persist();
                 }
+                if ui.button("设置").small().clicked() {
+                    self.settings_open = true;
+                }
                 if ui.button("添加工程").small().primary().clicked() {
                     self.add_open = true;
                 }
@@ -581,7 +605,8 @@ impl TaskDeck {
         if response.clicked() {
             self.selected = Some(index);
             if self.env.get(&self.projects[index].id).is_none() {
-                let report = EnvReport::check(&self.projects[index]);
+                let report =
+                    EnvReport::check(&self.projects[index], self.dotnet_path.as_deref());
                 let id = self.projects[index].id.clone();
                 self.env.insert(id, report);
             }
@@ -720,7 +745,8 @@ impl TaskDeck {
                                 .map(|report| report.ready(&project, *action))
                                 .unwrap_or(false);
                             let disabled = !ready || running_here || busy_elsewhere;
-                            let invocation = model::invocation(&project, *action);
+                            let invocation =
+                                model::invocation_with(&project, *action, self.dotnet_path.as_deref());
                             if ui
                                 .button(action.label())
                                 .disabled(disabled)
@@ -1001,6 +1027,99 @@ impl TaskDeck {
         }
     }
 
+    /// 设置：目前只有 dotnet 位置一项。
+    fn settings_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("settings") {
+            return;
+        }
+        let theme = ui.theme();
+        let (resolved, sdk) = env::probe_dotnet(self.dotnet_path.as_deref());
+        let mut close = false;
+        let mut pick = false;
+        let mut reset = false;
+
+        let _ = ui.dialog("settings").title("设置").children(|ui| {
+            ui.column().w(460.0).gap(9).children(|ui| {
+                ui.text("dotnet 位置").text_sm().text_color(theme.muted_foreground);
+                match &self.dotnet_path {
+                    Some(path) => ui.text(path.display().to_string()).text_sm(),
+                    None => ui.text("跟随 PATH 自动查找").text_sm(),
+                };
+                match &resolved {
+                    Some(path) => ui
+                        .text(format!("实际使用 {}", path.display()))
+                        .text_sm()
+                        .text_color(theme.muted_foreground),
+                    None => ui
+                        .text("没有找到 dotnet.exe，C# 工程无法构建")
+                        .text_sm()
+                        .text_color(theme.danger),
+                };
+                match &sdk {
+                    Some(dir) => ui
+                        .text(format!("SDK 已就绪：{}", dir.display()))
+                        .text_sm()
+                        .text_color(theme.muted_foreground),
+                    None => ui
+                        .text("缺少 SDK（只有运行时）：dotnet build 无法执行")
+                        .text_sm()
+                        .text_color(theme.warning),
+                };
+                ui.text("换一台机器或换了安装位置时，在这里挑对应目录下的 dotnet.exe。")
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+
+                ui.row().w_fill().gap(8).children(|ui| {
+                    if ui.button("选 dotnet.exe…").small().primary().clicked() {
+                        pick = true;
+                    }
+                    if ui
+                        .button("自动查找")
+                        .small()
+                        .disabled(self.dotnet_path.is_none())
+                        .clicked()
+                    {
+                        reset = true;
+                    }
+                    ui.spacer();
+                    if ui.button("关闭").small().clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if pick {
+            ui.show_file_dialog(
+                "dotnet",
+                FileDialog::open_file()
+                    .filter("dotnet", &["exe"])
+                    .title("选择 dotnet.exe"),
+            );
+        }
+        if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome("dotnet") {
+            if let Some(path) = paths.first() {
+                if path.is_file() {
+                    self.dotnet_path = Some(path.clone());
+                    self.status_line = format!("dotnet 已设为 {}", path.display());
+                } else {
+                    self.status_line = format!("不是有效文件：{}", path.display());
+                }
+                self.persist();
+                self.refresh_all_env();
+            }
+        }
+        if reset {
+            self.dotnet_path = None;
+            self.persist();
+            self.refresh_all_env();
+            self.status_line = "dotnet 改回按 PATH 查找".to_string();
+        }
+        if close {
+            ui.close_dialog("settings");
+        }
+    }
+
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
         if self.add_open {
             self.add_open = false;
@@ -1010,8 +1129,13 @@ impl TaskDeck {
             self.update_open = false;
             ui.open_dialog("update");
         }
+        if self.settings_open {
+            self.settings_open = false;
+            ui.open_dialog("settings");
+        }
 
         self.update_dialog(ui);
+        self.settings_dialog(ui);
 
         if ui.is_dialog_open("add") {
             let mut confirm = false;
