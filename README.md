@@ -60,7 +60,7 @@ TaskDeck/
 
 - 已是最新：显示远端版本号
 - 有新版本：显示版本、发布日期、Release 说明，可「打开下载页」或「下载并自动更新」
-- **安装版**（NSIS 装的，注册表 `HKLM\Software\TaskDeck\InstallDir` 与 exe 目录一致）：`curl.exe` 把 `*-setup.exe` 落到 `%TEMP%\TaskDeck-update\`，校验字节数后交互式拉起 NSIS 向导（不用 `/S`，让用户自己点）
+- **安装版**（NSIS 装的，注册表 `HKLM\Software\TaskDeck\InstallDir` 与 exe 目录一致）：`curl.exe` 把 `*-setup.exe` 落到 `%TEMP%\TaskDeck-update\`，校验字节数后交互式拉起 NSIS 向导（不用 `/S`，让用户自己点）。安装包带 `requireAdministrator`，TaskDeck 本身是普通权限跑的，所以这一步走 `ShellExecuteW` + `runas` 交给系统弹 UAC——用户点「是」向导才起来，点「否」弹窗会说「取消了管理员授权」，可以再点一次，不会像以前那样直接报 `os error 740`。
 - **便携版**（绿色 zip 解压出来的，注册表对不上）：下 `*-x64.zip` → 系统自带 `tar.exe` 解压 → 写一个替换脚本 → 本进程退出，脚本等 PID 消失后用 `robocopy /MIR` 覆盖 exe 所在目录并重新拉起新版本
 
 便携版替换的几条硬性保证：

@@ -308,11 +308,80 @@ fn download(asset: &Asset, sender: &std::sync::mpsc::Sender<Event>) -> Result<Pa
 }
 
 /// 拉起安装向导（交互式，不用 /S：让用户看清装到哪里、能不能覆盖正在运行的实例）。
+///
+/// NSIS 打出来的 setup.exe 带 `requireAdministrator`，而 TaskDeck 平时是普通权限跑的，
+/// 直接 `Command::spawn()` 会被系统顶回来（os error 740）。所以走 ShellExecuteW + `runas`，
+/// 由系统自己弹 UAC，用户点「是」以后向导才起来。
 pub fn run_installer(path: &std::path::Path) -> Result<(), String> {
+    match shell_execute_runas(path) {
+        None => Ok(()),
+        Some(message) => Err(message),
+    }
+}
+
+/// ShellExecuteW 的返回码 → 给用户看的一句话。`None` 表示已经起来了。
+fn explain_shell_error(code: isize) -> Option<String> {
+    // 1223 比 32 大，但它是「用户取消 UAC」，不是成功，得先单独接住
+    if code == 1223 {
+        return Some(CANCEL_TEXT.to_string());
+    }
+    if code > 32 {
+        return None;
+    }
+    let text = match code {
+        0 => "系统内存或资源不足，没能启动安装程序",
+        5 => CANCEL_TEXT,
+        31 => "系统里没有能打开这个安装包的程序",
+        32 => "找不到安装程序，文件可能已经被删掉了",
+        other => return Some(format!("无法启动安装程序（ShellExecute 返回 {other}）")),
+    };
+    Some(text.to_string())
+}
+
+const CANCEL_TEXT: &str = "取消了管理员授权，安装没有开始；需要时再点一次「下载并安装」";
+
+#[cfg(windows)]
+fn shell_execute_runas(path: &std::path::Path) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            window: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+
+    fn wide(text: &OsStr) -> Vec<u16> {
+        text.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = wide(OsStr::new("runas"));
+    let file = wide(path.as_os_str());
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    explain_shell_error(result)
+}
+
+#[cfg(not(windows))]
+fn shell_execute_runas(path: &std::path::Path) -> Option<String> {
     Command::new(path)
         .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("无法启动安装程序：{error}"))
+        .err()
+        .map(|error| format!("无法启动安装程序：{error}"))
 }
 
 /// 替换脚本。里面不写任何具体路径，全靠环境变量传，
@@ -577,5 +646,20 @@ mod tests {
         assert_eq!(find_exe_root(&base, "taskdeck.exe").unwrap(), base);
         assert!(find_exe_root(&base, "missing.exe").is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_error_codes_read_as_sentences() {
+        // 起来了：返回值都大于 32
+        assert!(explain_shell_error(33).is_none());
+        assert!(explain_shell_error(42).is_none());
+        // UAC 被取消：说清楚还能再点一次，而不是甩一个 740
+        let cancelled = explain_shell_error(5).expect("取消授权要有提示");
+        assert!(cancelled.contains("取消"));
+        assert_eq!(explain_shell_error(1223).as_deref(), Some(cancelled.as_str()));
+        // 文件没了 / 没有关联程序 / 未知码，都要有话说
+        assert!(explain_shell_error(32).unwrap().contains("找不到"));
+        assert!(explain_shell_error(31).unwrap().contains("没有能打开"));
+        assert!(explain_shell_error(2).unwrap().contains("ShellExecute"));
     }
 }
