@@ -141,6 +141,7 @@ pub fn install() -> Result<(), String> {
         add_default(&format!("{key}\\command"), &command_line(&exe, arg))
             .map_err(|err| format!("{key}\\command：{err}"))?;
     }
+    refresh_shell();
     Ok(())
 }
 
@@ -158,6 +159,7 @@ pub fn uninstall() -> Result<(), String> {
             errors.push(format!("{key}：{}", output.trim()));
         }
     }
+    refresh_shell();
     if errors.is_empty() {
         Ok(())
     } else {
@@ -214,6 +216,41 @@ fn quoted_path(command: &str) -> Option<String> {
         .split_whitespace()
         .next()
         .map(|path| path.to_string())
+}
+
+/// 让资源管理器重新读一遍右键菜单。
+///
+/// `*` 那一处写完就生效，但 `Directory` 与 `Directory\Background` 两处被资源管理器缓存着：
+/// 不刷新就得重启 explorer 才出现，删掉之后还会在菜单里留一条灰的死项。实测下面两步配合
+/// 之后不用重启：先 `SHChangeNotify(SHCNE_ASSOCCHANGED)`（必须带 `SHCNF_FLUSHNOWAIT`），
+/// 再跑一次 `ie4uinit.exe -show` 让 shell 界面刷新。任何一步失败都只当刷新失败，不影响注册。
+fn refresh_shell() {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHChangeNotify(event: i32, flags: u32, item1: *const u16, item2: *const u16);
+        }
+        const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+        const SHCNF_IDLIST: u32 = 0x0000;
+        const SHCNF_FLUSHNOWAIT: u32 = 0x2000;
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED,
+                SHCNF_IDLIST | SHCNF_FLUSHNOWAIT,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+        let mut command = Command::new("ie4uinit.exe");
+        crate::install::no_window(&mut command);
+        let _ = command
+            .arg("-show")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 /// 跑一次 `reg.exe`，返回 (退出码, 合并后的输出)。不弹黑框。

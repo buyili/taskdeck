@@ -72,7 +72,7 @@ TaskDeck/
 
 菜单项写三处，都不需要管理员权限：`HKCU\Software\Classes\*\shell\<key>`（所有文件类型，传 `%1`）、`HKCU\Software\Classes\Directory\shell\<key>`（文件夹，传 `%1`）、`HKCU\Software\Classes\Directory\Background\shell\<key>`（文件夹里的空白处，没有 `%1`，用 `%V` 拿当前目录）。Debug 构建用 `TaskDeck_Debug`、正式版用 `TaskDeck`，两份能共存。
 
-Win11 默认的新式右键菜单不显示这类旧式菜单项，要再点一次「显示更多选项」（或直接 Shift+右键 / Shift+F10）才看得到。改完注册表后文件那一处立刻生效，文件夹与空白处两处被资源管理器缓存，可能需要重启一次资源管理器（任务管理器里重启「Windows 资源管理器」）才刷新。
+Win11 默认的新式右键菜单不显示这类旧式菜单项，要再点一次「显示更多选项」（或直接 Shift+右键 / Shift+F10）才看得到。装完或移除后程序会主动刷新资源管理器（`SHChangeNotify(SHCNE_ASSOCCHANGED)` + `ie4uinit.exe -show`），所以文件夹那两处也不用重启资源管理器；万一菜单还是旧样子，把那个右键菜单关掉重开一次即可。
 
 被点的是文件时，程序用它所在的工程目录：从文件所在目录往上找最近的可识别工程根（右键 `src\main.rs` 落到 `Cargo.toml` 那一层，右键 `pubspec.yaml` 就是 Flutter 根），找不到就用文件的父目录；被点的是文件夹或文件夹空白处就直接用那个目录。EXE 挪了位置时设置页会标「建议更新」，点「更新菜单项」即可；卸载安装包时会顺手删掉正式版那三处。
 
