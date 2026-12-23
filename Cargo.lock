@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "taskdeck"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "cpui",
  "serde",

@@ -204,6 +204,27 @@ pub fn actions_for(project: &Project) -> Vec<TaskAction> {
 pub struct Artifact {
     pub label: &'static str,
     pub path: PathBuf,
+    /// 目录里若只有一层框架子目录（.NET 的 `bin\Debug\net8.0-…`）就再下探一层。
+    pub refine: bool,
+}
+
+/// `.NET` 的 `bin\Debug` 下面还有一层 TFM 目录，进去才是 exe；能下探就下探。
+pub fn refine_artifact(artifact: &Artifact) -> PathBuf {
+    if !artifact.refine {
+        return artifact.path.clone();
+    }
+    let Ok(entries) = std::fs::read_dir(&artifact.path) else {
+        return artifact.path.clone();
+    };
+    let dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .collect();
+    match dirs.len() {
+        1 => dirs.into_iter().next().unwrap_or_else(|| artifact.path.clone()),
+        _ => artifact.path.clone(),
+    }
 }
 
 /// 某工程构建后会写出的目录。目录可能还没生成（没构建过），由界面按需提示。
@@ -231,10 +252,12 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                 Artifact {
                     label: "Debug 产物",
                     path: outputs.join("debug"),
+                    refine: false,
                 },
                 Artifact {
                     label: "Release 产物",
                     path: outputs.join("release"),
+                    refine: false,
                 },
             ]
         }
@@ -246,6 +269,7 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                     .join("app")
                     .join("outputs")
                     .join("flutter-apk"),
+                refine: false,
             },
             Artifact {
                 label: "AAB 目录",
@@ -255,16 +279,19 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                     .join("outputs")
                     .join("bundle")
                     .join("release"),
+                refine: false,
             },
         ],
         ProjectKind::DotNet => vec![
             Artifact {
                 label: "Debug 产物",
                 path: root.join("bin").join("Debug"),
+                refine: true,
             },
             Artifact {
                 label: "Release 产物",
                 path: root.join("bin").join("Release"),
+                refine: true,
             },
         ],
         ProjectKind::Unknown => Vec::new(),
@@ -466,6 +493,33 @@ mod tests {
             .iter()
             .any(|a| a.path.ends_with("flutter-apk")));
         assert!(artifacts_for(&project(ProjectKind::Unknown, None)).is_empty());
+    }
+
+    #[test]
+    fn dotnet_artifact_refines_into_the_framework_folder() {
+        let base = std::env::temp_dir().join("td-artifact-refine");
+        let debug = base.join("bin").join("Debug");
+        std::fs::create_dir_all(debug.join("net8.0-windows")).expect("建临时目录");
+        let artifact = Artifact {
+            label: "Debug 产物",
+            path: debug.clone(),
+            refine: true,
+        };
+        assert_eq!(refine_artifact(&artifact), debug.join("net8.0-windows"));
+
+        // 出现第二个框架目录时不猜，留在 bin\Debug
+        std::fs::create_dir_all(debug.join("net9.0")).expect("建临时目录");
+        assert_eq!(refine_artifact(&artifact), debug);
+
+        // 非 .NET 产物不折进去
+        let plain = Artifact {
+            label: "APK 目录",
+            path: debug.clone(),
+            refine: false,
+        };
+        assert_eq!(refine_artifact(&plain), debug);
+
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

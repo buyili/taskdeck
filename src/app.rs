@@ -287,14 +287,15 @@ impl TaskDeck {
 
     /// 在资源管理器里打开某处产物目录；目录还没生成时退到最近的已存在上级。
     fn open_artifact(&mut self, artifact: &model::Artifact) {
-        match reveal_dir(&artifact.path) {
-            Ok(opened) if opened == artifact.path => {
-                self.status_line = format!("已打开 {}", artifact.path.display());
+        let target = model::refine_artifact(artifact);
+        match reveal_dir(&target) {
+            Ok(opened) if opened == target => {
+                self.status_line = format!("已打开 {}", target.display());
             }
             Ok(opened) => {
                 self.status_line = format!(
                     "{} 还没生成，已打开上级 {}",
-                    artifact.path.display(),
+                    target.display(),
                     opened.display()
                 );
             }

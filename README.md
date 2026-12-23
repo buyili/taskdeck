@@ -143,7 +143,7 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 - 设置：顶栏「设置」里可以手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「自动查找」改回按 PATH 找。路径存在 `dotnet_path` 里，跟着配置文件走
 - dotnet 候选列表：设置页直接列出环境里所有能找到的 `dotnet.exe`——`PATH` 的每个目录，加上 `Program Files`、`Program Files (x86)`、`%LOCALAPPDATA%\Microsoft\dotnet`、`DOTNET_ROOT`、`DOTNET_ROOT(x86)`。每条标出来源、SDK 版本（或多个版本）或「只有运行时」，有 SDK 的排前面，当前在用的标「当前」；点一下即切换，另有「重新扫描」。同一台机器上装了多个 .NET（比如用户目录下的 `~\.dotnet` 与 `C:\Program Files\dotnet`）时，不必知道路径也能挑到带 SDK 的那个
 - 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`、`dotnet build|publish|clean …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
-- 产物：「产物」分组一键在资源管理器里打开输出目录——Android 按当前模块定位到 `build\outputs\apk\debug|release`，Flutter 打开 `build\app\outputs\flutter-apk` 与 `bundle\release`，C# 打开 `bin\Debug`、`bin\Release`。目录还没生成时退到最近的已存在上级并在状态行说明，不弹错误框
+- 产物：「产物」分组一键在资源管理器里打开输出目录——Android 按当前模块定位到 `build\outputs\apk\debug|release`，Flutter 打开 `build\app\outputs\flutter-apk` 与 `bundle\release`，C# 打开 `bin\Debug`、`bin\Release`（只有一层框架子目录时自动进到 `net8.0-…` 里，直接看到 exe）。目录还没生成时退到最近的已存在上级并在状态行说明，不弹错误框
 - 单工程互斥：同一工程同一时间只跑一个任务，其他工程不受影响
 - 中止：`taskkill /T /F` 结束整棵进程树
 - 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题
