@@ -1,0 +1,21 @@
+[package]
+name = "taskdeck"
+version = "0.1.0"
+edition = "2021"
+description = "TaskDeck — Android / Flutter 工程构建操作台，Rust + CPUI"
+authors = ["buyili"]
+
+[dependencies]
+cpui = "0.2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "taskdeck"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true

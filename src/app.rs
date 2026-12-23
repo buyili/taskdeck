@@ -1,0 +1,798 @@
+//! 主界面：三栏布局、工程状态与任务控制。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, Shortcut, Style, Ui};
+
+use crate::detector;
+use crate::env::EnvReport;
+use crate::model::{self, Project, ProjectKind, TaskAction};
+use crate::runner::{self, RunEvent};
+use crate::store::{self, Saved, SavedProject};
+
+const LOG_LIMIT: usize = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ok,
+    Failed,
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Normal,
+    Cmd,
+    Warn,
+    Err,
+}
+
+struct LogLine {
+    tone: Tone,
+    text: String,
+}
+
+struct Running {
+    project: String,
+    action: TaskAction,
+    pid: u32,
+    started: Instant,
+    rx: Receiver<RunEvent>,
+}
+
+pub struct TaskDeck {
+    projects: Vec<Project>,
+    selected: Option<usize>,
+    env: HashMap<String, EnvReport>,
+    logs: Vec<LogLine>,
+    running: Option<Running>,
+    aborting: bool,
+    outcome: HashMap<String, Outcome>,
+    left_width: f32,
+    console_height: f32,
+    dark: Option<bool>,
+    search: String,
+    add_open: bool,
+    add_path: String,
+    add_name: String,
+    status_line: String,
+}
+
+impl TaskDeck {
+    pub fn new(saved: Saved) -> Self {
+        let mut app = TaskDeck {
+            projects: Vec::new(),
+            selected: None,
+            env: HashMap::new(),
+            logs: Vec::new(),
+            running: None,
+            aborting: false,
+            outcome: HashMap::new(),
+            left_width: saved.left_width,
+            console_height: saved.console_height,
+            dark: saved.dark,
+            search: String::new(),
+            add_open: false,
+            add_path: String::new(),
+            add_name: String::new(),
+            status_line: String::new(),
+        };
+        for record in saved.projects {
+            let path = PathBuf::from(&record.path);
+            let project = build_project(path, record.name, record.module);
+            if project.kind.is_known() {
+                let report = EnvReport::check(&project);
+                app.env.insert(project.id.clone(), report);
+            }
+            if saved.selected.as_deref() == Some(project.id.as_str()) {
+                app.selected = Some(app.projects.len());
+            }
+            app.projects.push(project);
+        }
+        app
+    }
+
+    // ---------- 数据操作 ----------
+
+    fn refresh(&mut self, index: usize) {
+        let Some(old) = self.projects.get(index) else {
+            return;
+        };
+        let project = build_project(old.path.clone(), old.display_name.clone(), old.module.clone());
+        let report = EnvReport::check(&project);
+        self.env.insert(project.id.clone(), report);
+        self.projects[index] = project;
+    }
+
+    fn add_project(&mut self, path: PathBuf, name: String) {
+        if !path.is_dir() {
+            self.status_line = format!("目录不存在：{}", path.display());
+            return;
+        }
+        if self.projects.iter().any(|p| p.path == path) {
+            self.status_line = "该工程已在列表中".to_string();
+            return;
+        }
+        let project = build_project(path, name, None);
+        let known = project.kind.is_known();
+        let label = project.display_name.clone();
+        let kind = project.kind;
+        let report = EnvReport::check(&project);
+        self.env.insert(project.id.clone(), report);
+        self.projects.push(project);
+        self.selected = Some(self.projects.len() - 1);
+        self.status_line = if known {
+            format!("已添加 {label}（{}）", kind.label())
+        } else {
+            format!("已添加 {label}，但未识别出工程类型")
+        };
+        self.persist();
+    }
+
+    fn remove_project(&mut self, index: usize) {
+        if index >= self.projects.len() {
+            return;
+        }
+        let project = self.projects.remove(index);
+        self.env.remove(&project.id);
+        self.outcome.remove(&project.id);
+        if self.running.as_ref().map(|r| r.project == project.id).unwrap_or(false) {
+            self.stop_running();
+        }
+        self.selected = if self.projects.is_empty() {
+            None
+        } else {
+            Some(index.min(self.projects.len() - 1))
+        };
+        self.persist();
+    }
+
+    fn persist(&mut self) {
+        let saved = Saved {
+            version: 1,
+            projects: self
+                .projects
+                .iter()
+                .map(|p| SavedProject {
+                    path: p.path.display().to_string(),
+                    name: p.display_name.clone(),
+                    module: p.module.clone(),
+                })
+                .collect(),
+            left_width: self.left_width,
+            console_height: self.console_height,
+            selected: self
+                .selected
+                .and_then(|i| self.projects.get(i))
+                .map(|p| p.id.clone()),
+            dark: self.dark,
+        };
+        store::save(&saved);
+    }
+
+    fn push_log(&mut self, tone: Tone, text: impl Into<String>) {
+        if self.logs.len() >= LOG_LIMIT {
+            self.logs.remove(0);
+        }
+        self.logs.push(LogLine {
+            tone,
+            text: text.into(),
+        });
+    }
+
+    // ---------- 任务 ----------
+
+    fn start(&mut self, action: TaskAction) {
+        let Some(index) = self.selected else { return };
+        let Some(project) = self.projects.get(index) else {
+            return;
+        };
+        if self.running.is_some() {
+            self.status_line = "已有任务在运行，先中止或等待完成".to_string();
+            return;
+        }
+        if let Some(report) = self.env.get(&project.id) {
+            if !report.ready(project, action) {
+                self.status_line = format!("环境不满足：{}", report.warnings(project).join("；"));
+                return;
+            }
+        }
+        let invocation = model::invocation(project, action);
+        let command = invocation.display();
+        let cwd = project.path.clone();
+        let id = project.id.clone();
+        match runner::start(&invocation.program, &invocation.args, &cwd) {
+            Ok((pid, rx)) => {
+                self.push_log(Tone::Cmd, format!("> {command}"));
+                self.push_log(Tone::Normal, format!("工作目录 {}", cwd.display()));
+                self.running = Some(Running {
+                    project: id,
+                    action,
+                    pid,
+                    started: Instant::now(),
+                    rx,
+                });
+                self.aborting = false;
+                self.status_line = format!("{} 已启动", action.label());
+            }
+            Err(error) => {
+                self.push_log(Tone::Err, format!("无法启动进程：{error}"));
+                self.status_line = "启动失败".to_string();
+            }
+        }
+    }
+
+    fn stop_running(&mut self) {
+        if let Some(run) = self.running.take() {
+            runner::stop(run.pid);
+            self.push_log(Tone::Warn, format!("已请求中止 {}", run.action.label()));
+            self.outcome.insert(run.project, Outcome::Aborted);
+        }
+        self.aborting = true;
+    }
+
+    fn poll(&mut self) {
+        let Some(run) = self.running.as_mut() else {
+            return;
+        };
+        let mut exit = None;
+        loop {
+            match run.rx.try_recv() {
+                Ok(RunEvent::Line(text)) => {
+                    let tone = classify(&text);
+                    if self.logs.len() >= LOG_LIMIT {
+                        self.logs.remove(0);
+                    }
+                    self.logs.push(LogLine { tone, text });
+                }
+                Ok(RunEvent::Exit(code)) => {
+                    exit = Some(code);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(code) = exit {
+            let run = self.running.take().expect("running");
+            let outcome = if self.aborting {
+                Outcome::Aborted
+            } else if code == Some(0) {
+                Outcome::Ok
+            } else {
+                Outcome::Failed
+            };
+            let elapsed = run.started.elapsed().as_secs();
+            let text = match outcome {
+                Outcome::Ok => format!("{} 完成，用时 {elapsed}s", run.action.label()),
+                Outcome::Failed => format!(
+                    "{} 失败，退出码 {}，用时 {elapsed}s",
+                    run.action.label(),
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
+                ),
+                Outcome::Aborted => format!("{} 已中止，用时 {elapsed}s", run.action.label()),
+            };
+            let tone = match outcome {
+                Outcome::Ok => Tone::Normal,
+                _ => Tone::Err,
+            };
+            self.push_log(tone, text.clone());
+            self.status_line = text;
+            self.outcome.insert(run.project, outcome);
+            self.aborting = false;
+        }
+    }
+
+    // ---------- UI ----------
+
+    fn top_bar(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .bg(theme.surface)
+            .children(|ui| {
+                ui.text("TaskDeck").text_color(theme.foreground);
+                ui.text("任务台").text_sm().text_color(theme.muted_foreground);
+                ui.spacer();
+                let label = match self.dark {
+                    Some(true) => "深色",
+                    Some(false) => "浅色",
+                    None => "跟随系统",
+                };
+                if ui.button(label).small().clicked() {
+                    self.dark = match self.dark {
+                        None => Some(true),
+                        Some(true) => Some(false),
+                        Some(false) => None,
+                    };
+                    self.persist();
+                }
+                if ui.button("添加工程").small().primary().clicked() {
+                    self.add_open = true;
+                }
+            });
+    }
+
+    fn left_panel(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(10)
+            .gap(8)
+            .bg(theme.background)
+            .children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("工程").text_sm().text_color(theme.muted_foreground);
+                    ui.spacer();
+                    if ui.button("刷新").small().clicked() {
+                        for index in 0..self.projects.len() {
+                            self.refresh(index);
+                        }
+                        self.status_line = "已重新识别全部工程".to_string();
+                    }
+                });
+                ui.text_input(&mut self.search).placeholder("过滤名称或路径");
+
+                let keyword = self.search.to_lowercase();
+                let rows: Vec<usize> = self
+                    .projects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        keyword.is_empty()
+                            || p.display_name.to_lowercase().contains(&keyword)
+                            || p.path.display().to_string().to_lowercase().contains(&keyword)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+
+                if rows.is_empty() {
+                    ui.empty("还没有工程").description("点右上角“添加工程”选择目录");
+                    return;
+                }
+
+                ui.list(rows.len())
+                    .row_height(58.0)
+                    .fill()
+                    .show(|ui, row| {
+                        let index = rows[row];
+                        self.project_row(ui, index);
+                    });
+            });
+    }
+
+    fn project_row(&mut self, ui: &mut Ui<'_>, index: usize) {
+        let theme = ui.theme();
+        let selected = self.selected == Some(index);
+        let Some(project) = self.projects.get(index) else {
+            return;
+        };
+        let name = project.display_name.clone();
+        let path = project.path.display().to_string();
+        let kind = project.kind.label();
+        let dot = self.dot_color(index, theme);
+        let background = if selected {
+            theme.background.mix(theme.accent, 0.16)
+        } else {
+            theme.background
+        };
+
+        let (_, response) = ui
+            .container(
+                Style::column()
+                    .w_fill()
+                    .h(56.0)
+                    .p(8)
+                    .gap(4)
+                    .rounded(6)
+                    .bg(background),
+            )
+            .hover(|style| style.bg(theme.muted))
+            .children_with_response(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(kind).text_sm().text_color(theme.muted_foreground);
+                    ui.text(name.clone()).text_color(theme.foreground);
+                    ui.spacer();
+                    ui.text("●").text_color(dot);
+                });
+                ui.text(path.clone()).text_sm().text_color(theme.muted_foreground);
+            });
+
+        if response.clicked() {
+            self.selected = Some(index);
+            if self.env.get(&self.projects[index].id).is_none() {
+                let report = EnvReport::check(&self.projects[index]);
+                let id = self.projects[index].id.clone();
+                self.env.insert(id, report);
+            }
+            self.persist();
+        }
+
+        if response.secondary_clicked() {
+            self.selected = Some(index);
+            self.remove_project(index);
+        }
+    }
+
+    fn dot_color(&self, index: usize, theme: cpui::Theme) -> cpui::Color {
+        let Some(project) = self.projects.get(index) else {
+            return theme.muted_foreground;
+        };
+        if self.running.as_ref().map(|r| r.project == project.id).unwrap_or(false) {
+            return theme.accent;
+        }
+        match self.outcome.get(&project.id) {
+            Some(Outcome::Ok) => theme.success,
+            Some(Outcome::Failed) => theme.danger,
+            Some(Outcome::Aborted) => theme.warning,
+            None => theme.muted_foreground,
+        }
+    }
+
+    fn middle_panel(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let Some(index) = self.selected else {
+            ui.column().w_fill().h_fill().p(16).children(|ui| {
+                ui.text("从左侧选择一个工程").text_color(theme.muted_foreground);
+            });
+            return;
+        };
+        let Some(project) = self.projects.get(index).cloned() else {
+            return;
+        };
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(12)
+            .gap(10)
+            .bg(theme.background)
+            .children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(project.kind.label())
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                    ui.text(project.display_name.clone()).text_color(theme.foreground);
+                });
+                ui.text(project.path.display().to_string())
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+
+                if project.modules.len() > 1 {
+                    ui.text("目标模块").text_sm().text_color(theme.muted_foreground);
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        for module in &project.modules {
+                            let active = project.module.as_deref() == Some(module.name.as_str());
+                            let label = format!(
+                                "{} {}",
+                                module.name,
+                                if module.installable { "App" } else { "Lib" }
+                            );
+                            let button = ui.button(label).small();
+                            let button = if active { button.primary() } else { button.outline() };
+                            if button.clicked() {
+                                self.projects[index].module = Some(module.name.clone());
+                                self.persist();
+                            }
+                        }
+                    });
+                }
+
+                if !project.note.is_empty() {
+                    ui.text(project.note.clone()).text_sm().text_color(theme.warning);
+                }
+
+                if project.kind == ProjectKind::Unknown {
+                    ui.text("无法识别该工程").text_color(theme.danger);
+                    if ui.button("重新识别").small().clicked() {
+                        self.refresh(index);
+                    }
+                    return;
+                }
+
+                let warnings = self
+                    .env
+                    .get(&project.id)
+                    .map(|report| report.warnings(&project))
+                    .unwrap_or_default();
+                for warning in &warnings {
+                    ui.text(format!("⚠ {warning}"))
+                        .text_sm()
+                        .text_color(theme.warning);
+                }
+
+                ui.separator();
+
+                let running_here = self
+                    .running
+                    .as_ref()
+                    .map(|r| r.project == project.id)
+                    .unwrap_or(false);
+                let busy_elsewhere = self.running.is_some() && !running_here;
+                let report = self.env.get(&project.id).cloned();
+
+                let actions = model::actions_for(&project);
+                let mut groups: Vec<&'static str> = Vec::new();
+                for action in &actions {
+                    if !groups.contains(&action.group()) {
+                        groups.push(action.group());
+                    }
+                }
+
+                for group in groups {
+                    ui.text(group).text_sm().text_color(theme.muted_foreground);
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        for action in actions.iter().filter(|a| a.group() == group) {
+                            let ready = report
+                                .as_ref()
+                                .map(|report| report.ready(&project, *action))
+                                .unwrap_or(false);
+                            let disabled = !ready || running_here || busy_elsewhere;
+                            let invocation = model::invocation(&project, *action);
+                            if ui
+                                .button(action.label())
+                                .disabled(disabled)
+                                .tooltip(invocation.display())
+                                .clicked()
+                            {
+                                self.start(*action);
+                            }
+                        }
+                    });
+                }
+
+                ui.spacer();
+
+                if running_here {
+                    let elapsed = self
+                        .running
+                        .as_ref()
+                        .map(|r| r.started.elapsed().as_secs())
+                        .unwrap_or(0);
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(format!("运行中 · {elapsed}s"))
+                            .text_color(theme.accent);
+                        ui.spacer();
+                        if ui.button("中止任务").danger().clicked() {
+                            self.stop_running();
+                        }
+                    });
+                } else {
+                    ui.text(self.status_line.clone())
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                }
+            });
+    }
+
+    fn console_panel(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .bg(theme.surface)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .py(6)
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("输出").text_sm().text_color(theme.muted_foreground);
+                        ui.spacer();
+                        if ui.button("清空").small().clicked() {
+                            self.logs.clear();
+                        }
+                        if ui.button("复制").small().clicked() {
+                            let text = self
+                                .logs
+                                .iter()
+                                .map(|line| line.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.copy_text(text);
+                        }
+                    });
+                ui.separator();
+                ui.scroll()
+                    .w_fill()
+                    .h_fill()
+                    .p(10)
+                    .stick_to_end()
+                    .children(|ui| {
+                        if self.logs.is_empty() {
+                            ui.text("尚无输出").text_sm().text_color(theme.muted_foreground);
+                        }
+                        for line in &self.logs {
+                            let color = match line.tone {
+                                Tone::Normal => theme.foreground,
+                                Tone::Cmd => theme.accent,
+                                Tone::Warn => theme.warning,
+                                Tone::Err => theme.danger,
+                            };
+                            ui.text(line.text.clone()).text_sm().text_color(color);
+                        }
+                    });
+            });
+    }
+
+    fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        if self.add_open {
+            self.add_open = false;
+            ui.open_dialog("add");
+        }
+
+        if ui.is_dialog_open("add") {
+            let mut confirm = false;
+            let mut cancel = false;
+            let _ = ui.dialog("add").title("添加工程").children(|ui| {
+                ui.column().w(460.0).gap(10).children(|ui| {
+                    ui.text("工程目录").text_sm();
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        ui.text_input(&mut self.add_path).placeholder("D:\\path\\to\\project");
+                        if ui.button("浏览…").small().clicked() {
+                            ui.show_file_dialog("pick", FileDialog::open_folder().title("选择工程目录"));
+                        }
+                    });
+                    ui.text("显示名（留空则取目录名）").text_sm();
+                    ui.text_input(&mut self.add_name).placeholder("例如 我的 App");
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("添加").primary().clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            });
+
+            if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome("pick") {
+                if let Some(path) = paths.first() {
+                    self.add_path = path.display().to_string();
+                    if self.add_name.trim().is_empty() {
+                        self.add_name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                    }
+                }
+            }
+
+            if confirm {
+                let path = PathBuf::from(self.add_path.trim());
+                let name = self.add_name.trim().to_string();
+                self.add_path.clear();
+                self.add_name.clear();
+                ui.close_dialog("add");
+                self.add_project(path, name);
+            } else if cancel {
+                ui.close_dialog("add");
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        if let Some(shortcut) = Shortcut::parse("ctrl-o") {
+            if ui.shortcut_pressed(shortcut) && !ui.is_dialog_open("add") {
+                self.add_open = true;
+            }
+        }
+        if let Some(shortcut) = Shortcut::parse("f5") {
+            if ui.shortcut_pressed(shortcut) {
+                if let Some(index) = self.selected {
+                    self.refresh(index);
+                }
+            }
+        }
+        if let Some(shortcut) = Shortcut::parse("ctrl-l") {
+            if ui.shortcut_pressed(shortcut) {
+                self.logs.clear();
+            }
+        }
+    }
+}
+
+impl App for TaskDeck {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_appearance(match self.dark {
+            Some(true) => Appearance::Dark,
+            Some(false) => Appearance::Light,
+            None => Appearance::System,
+        });
+
+        self.poll();
+        self.shortcuts(ui);
+
+        let mut left = self.left_width;
+        let mut console = self.console_height;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .children(|ui| {
+                self.top_bar(ui);
+                ui.separator();
+                ui.resizable(&mut left)
+                    .min(180.0)
+                    .max(360.0)
+                    .first(|ui| self.left_panel(ui))
+                    .second(|ui| {
+                        ui.resizable(&mut console)
+                            .vertical()
+                            .size_second()
+                            .min(120.0)
+                            .max(620.0)
+                            .first(|ui| self.middle_panel(ui))
+                            .second(|ui| self.console_panel(ui));
+                    });
+            });
+
+        self.left_width = left;
+        self.console_height = console;
+
+        self.dialogs(ui);
+
+        if self.running.is_some() {
+            ui.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+}
+
+fn build_project(path: PathBuf, name: String, module: Option<String>) -> Project {
+    let detect = detector::detect(&path);
+    let display_name = if name.trim().is_empty() {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".to_string())
+    } else {
+        name
+    };
+    let module = match module {
+        Some(module) if detect.modules.iter().any(|m| m.name == module) => Some(module),
+        _ => detect.modules.first().map(|m| m.name.clone()),
+    };
+    Project {
+        id: path.display().to_string().to_lowercase(),
+        path,
+        display_name,
+        kind: detect.kind,
+        modules: detect.modules,
+        module,
+        note: detect.note,
+    }
+}
+
+fn classify(line: &str) -> Tone {
+    let lower = line.to_lowercase();
+    if lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("exception")
+        || lower.starts_with("e: ")
+    {
+        Tone::Err
+    } else if lower.contains("warning") || lower.starts_with("w: ") {
+        Tone::Warn
+    } else {
+        Tone::Normal
+    }
+}
+
+/// 未使用但保留：判断路径是否仍是工程目录。
+#[allow(dead_code)]
+fn is_project(path: &Path) -> bool {
+    detector::detect(path).kind.is_known()
+}
+
+#[allow(dead_code)]
+fn unused_align() -> Align {
+    Align::Start
+}

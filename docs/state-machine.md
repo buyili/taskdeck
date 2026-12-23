@@ -1,0 +1,120 @@
+# TaskDeck 页面状态机
+
+## 核心约束
+
+- 单个工程：同一时刻最多一个任务在运行。
+- 不同工程：允许并行运行。
+- 全局状态只用于统计与提示，不跨工程锁死按钮。
+
+## 状态定义
+
+### 全局状态
+
+| 状态 | 含义 |
+| --- | --- |
+| G_Idle | 无任何任务运行 |
+| G_Running | 至少一个任务运行中 |
+
+### 工程状态
+
+| 状态 | 含义 |
+| --- | --- |
+| P_Unselected | 未选中 |
+| P_Checking | 识别 / 环境校验中 |
+| P_Ready | 已选中，识别成功，环境通过 |
+| P_EnvWarn | 已选中，识别成功，依赖缺失 |
+| P_IdentifyFail | 已选中，无法识别 |
+| P_Running | 该工程正在执行任务 |
+| P_Success | 上次任务成功 |
+| P_Failed | 上次任务失败 |
+| P_Aborted | 上次任务被用户中止 |
+
+## 事件
+
+| 事件 | 来源 |
+| --- | --- |
+| E_SelectProject | 点击列表项 |
+| E_RefreshProject | 重新识别（单个 / 全部） |
+| E_ChangeModule | 切换 Android 模块 |
+| E_ClickTask | 点击任务按钮 |
+| E_ClickStop | 请求中止 |
+| E_StopConfirmed | 确认中止 |
+| E_ProcessExitOk | 进程退出码为 0 |
+| E_ProcessExitErr | 退出码非 0 |
+| E_ProcessAborted | 进程被中止 |
+| E_AddProject | 添加工程 |
+| E_RemoveProject | 移除工程 |
+| E_AppStart | 启动加载配置 |
+
+## 主流转路径
+
+1. 选中可用工程并正常执行
+   `P_Unselected` → E_SelectProject → `P_Checking` → `P_Ready`
+   → E_ClickTask → `P_Running`（全局 `G_Idle → G_Running`）
+   → E_ProcessExitOk → `P_Success` →（无其他运行任务）`G_Idle`
+
+2. 运行中手动中止
+   `P_Running` → E_ClickStop → 弹出确认
+   - 取消：保持 `P_Running`
+   - 确认：E_StopConfirmed → 终止进程树 → `P_Aborted`
+
+3. 进程异常退出
+   `P_Running` → E_ProcessExitErr → `P_Failed`
+
+4. 识别失败
+   `P_Unselected` → E_SelectProject → `P_Checking` → `P_IdentifyFail`
+
+5. 识别成功但环境缺失
+   `P_Unselected` → E_SelectProject → `P_Checking` → `P_EnvWarn`
+
+6. 切换模块（仅 Android 多模块）
+   `P_Ready / P_EnvWarn` → E_ChangeModule → `P_Checking` → `P_Ready / P_EnvWarn / P_IdentifyFail`
+
+7. 切换其他工程，原任务继续
+   工程 A 保持 `P_Running`；工程 B 按识别结果进入对应状态；全局保持 `G_Running`
+
+## 状态跳转表
+
+| 当前状态 | 事件 | 目标状态 | 行为 |
+| --- | --- | --- | --- |
+| P_Unselected | E_SelectProject | P_Checking | 异步识别 + 环境校验 |
+| P_Checking | 识别完成且环境通过 | P_Ready | 渲染按钮组 |
+| P_Checking | 识别完成但依赖缺失 | P_EnvWarn | 渲染按钮组并置灰 |
+| P_Checking | 识别失败 | P_IdentifyFail | 显示失败原因 |
+| P_Ready | E_ClickTask | P_Running | 启动子进程，输出首行写命令行 |
+| P_EnvWarn | E_ClickTask（可用按钮） | P_Running | 同上 |
+| P_EnvWarn | E_ClickTask（禁用按钮） | 不变 | 无响应 |
+| P_Running | E_ProcessExitOk | P_Success | 记录耗时，解析产物 |
+| P_Running | E_ProcessExitErr | P_Failed | 定位首个错误行 |
+| P_Running | E_StopConfirmed | P_Aborted | 终止进程树 |
+| P_Success / P_Failed / P_Aborted | E_ClickTask | P_Running | 清除上次结果标记 |
+| 任意 | E_RefreshProject | P_Checking | 重新识别 |
+| 任意 | E_RemoveProject | （移除） | 若运行中先中止再移除 |
+
+## 弹窗状态机
+
+### 中止确认
+
+`Modal_Closed` → E_ClickStop → `Modal_StopConfirmOpen`
+- 确认：E_StopConfirmed，关闭弹窗
+- 取消：关闭弹窗，维持 `P_Running`
+
+### 添加工程
+
+`Modal_Closed` → E_AddProject → `Modal_AddOpen`
+- 确认：写入列表并识别，关闭弹窗
+- 取消：不改动，关闭弹窗
+
+### 设置
+
+`Modal_Closed` → 打开设置 → `Modal_SettingsOpen`
+- 保存：写配置并重新环境校验，关闭弹窗
+- 取消：丢弃修改，关闭弹窗
+
+## 边界规则
+
+1. 切换选中工程不中止其他工程运行中的任务。
+2. 移除运行中的工程：先中止，再移除记录（不删磁盘文件）。
+3. 关闭窗口时若存在运行任务，先确认再清理进程。
+4. 识别与环境校验异步执行，期间界面为 `P_Checking`，不阻塞其他工程操作。
+5. 任务中止与失败分开统计，状态颜色区分（失败红、中止灰）。
