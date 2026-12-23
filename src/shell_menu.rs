@@ -158,13 +158,20 @@ fn icon_value(exe: &str) -> String {
 }
 
 /// 注册（或更新）菜单项。失败时带上出错的子键和 reg.exe 的原话。
+///
+/// 菜单项那层只放两个东西：默认值（菜单文案）和一个名叫 `Icon` 的**值**。0.3.18 及以前
+/// 把 `Icon` 当子键写（`reg add <key>\Icon /ve`），资源管理器只认同名值，于是菜单项没图标、
+/// regedit 里还多出一个可展开的 `Icon` 节点；这里先清掉那类脏子键，再按值写。
 pub fn install() -> Result<(), String> {
     let menu = current();
     let exe = exe_path();
     for (key, arg) in menu.scopes() {
+        let dirty = format!("{key}\\Icon");
+        if read_default(&dirty).is_some() {
+            let _ = run_reg(&["delete", &dirty, "/f"]);
+        }
         add_default(&key, menu.label).map_err(|err| format!("{key}：{err}"))?;
-        add_default(&format!("{key}\\Icon"), &icon_value(&exe))
-            .map_err(|err| format!("{key}\\Icon：{err}"))?;
+        add_value(&key, "Icon", &icon_value(&exe)).map_err(|err| format!("{key}\\Icon：{err}"))?;
         add_default(&format!("{key}\\command"), &command_line(&exe, arg))
             .map_err(|err| format!("{key}\\command：{err}"))?;
     }
@@ -207,6 +214,43 @@ fn add_default(key: &str, value: &str) -> Result<(), String> {
     } else {
         Err(format!("reg add 退出码 {code}：{}", output.trim()))
     }
+}
+
+/// `reg add` 写一个命名值时的参数（不含最后的 `/f`），单独拆出来方便测。
+fn named_value_args<'a>(key: &'a str, name: &'a str, data: &'a str) -> Vec<&'a str> {
+    vec!["add", key, "/v", name, "/t", "REG_SZ", "/d", data]
+}
+
+/// 在 `key` 这一层写一个命名值（`Icon` 这种），不会建子键。
+fn add_value(key: &str, name: &str, data: &str) -> Result<(), String> {
+    let mut args = named_value_args(key, name, data);
+    args.push("/f");
+    let (code, output) = run_reg(&args);
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "reg add /v {name} 退出码 {code}：{}",
+            output.trim()
+        ))
+    }
+}
+
+/// 读一个命名值；键或值不存在返回 `None`。
+fn read_value(key: &str, name: &str) -> Option<String> {
+    let (code, output) = run_reg(&["query", key, "/v", name]);
+    if code != 0 {
+        return None;
+    }
+    for line in output.lines() {
+        if let Some(index) = line.find("REG_SZ") {
+            let value = line[index + "REG_SZ".len()..].trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 读一个子键的默认值；键或值不存在返回 `None`。
@@ -442,6 +486,26 @@ mod tests {
         assert_eq!(quoted_path("\"broken"), None);
     }
 
+    #[test]
+    fn named_value_args_write_a_value_not_a_subkey() {
+        // 写 Icon 必须走 /v，不能是 /ve（/ve 会把它当成子键的默认值）
+        let args = named_value_args("HKEY_CURRENT_USER\\x", "Icon", "D:\\a.exe,0");
+        assert_eq!(
+            args,
+            vec![
+                "add",
+                "HKEY_CURRENT_USER\\x",
+                "/v",
+                "Icon",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "D:\\a.exe,0"
+            ]
+        );
+        assert!(!args.contains(&"/ve"));
+    }
+
     /// 手动跑：`cargo test registry_roundtrip -- --ignored`。
     /// 会真的写 HKCU 的菜单项，跑完自己删掉，机器上不留痕。
     #[test]
@@ -460,6 +524,14 @@ mod tests {
             let command =
                 read_default(&format!("{key}\\command")).unwrap_or_else(|| panic!("缺 command：{key}"));
             assert!(command.ends_with(&format!("--add \"{arg}\"")));
+            // Icon 是这一层的值，不是子键
+            let icon =
+                read_value(&key, "Icon").unwrap_or_else(|| panic!("缺 Icon 值：{key}"));
+            assert!(icon.ends_with(",0"), "Icon 要带序号：{icon}");
+            assert!(
+                read_default(&format!("{key}\\Icon")).is_none(),
+                "Icon 不该是子键：{key}"
+            );
         }
 
         uninstall().expect("移除");
