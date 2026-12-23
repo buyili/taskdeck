@@ -83,35 +83,85 @@ $final.Dispose()
 if (-not [object]::ReferenceEquals($trimmed, $original)) { $trimmed.Dispose() }
 $original.Dispose()
 
-# 多尺寸 ICO，每个条目存 PNG（Windows Vista 起支持）
+# 多尺寸 ICO。
+# 小尺寸必须存 32 位 DIB（BMP），只有 256 才用 PNG：
+# 资源管理器右键菜单这类位置取小图标只认 DIB 条目，
+# 全 PNG 的 ico 在菜单里会显示成空白（0.3.18 之前的坑）。
+function Get-DibBlob([System.Drawing.Bitmap]$Bitmap) {
+    $w = $Bitmap.Width
+    $h = $Bitmap.Height
+    $rect = New-Object System.Drawing.Rectangle(0, 0, $w, $h)
+    $data = $Bitmap.LockBits($rect, $LockRead, $PixelFmt)
+    $stride = $data.Stride
+    $pixels = New-Object byte[] ($stride * $h)
+    [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $pixels, 0, $pixels.Length)
+    $Bitmap.UnlockBits($data)
+
+    $maskStride = [int]([math]::Ceiling($w / 32.0) * 4)
+    $maskSize = $maskStride * $h
+
+    # BITMAPINFOHEADER，高度写两倍（XOR 位图 + AND 掩码）
+    $header = New-Object byte[] 40
+    [Array]::Copy([BitConverter]::GetBytes([uint32]40), 0, $header, 0, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]$w), 0, $header, 4, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]($h * 2)), 0, $header, 8, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]1), 0, $header, 12, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]32), 0, $header, 14, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $header, 16, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]($w * $h * 4 + $maskSize)), 0, $header, 20, 4)
+
+    $blob = New-Object byte[] (40 + $w * $h * 4 + $maskSize)
+    [Array]::Copy($header, 0, $blob, 0, 40)
+    $pos = 40
+    for ($y = $h - 1; $y -ge 0; $y--) {
+        [Array]::Copy($pixels, $y * $stride, $blob, $pos, $w * 4)
+        $pos += $w * 4
+    }
+    # AND 掩码全 0，不透明由 alpha 决定
+    return $blob
+}
+
 $sizes = 16, 24, 32, 48, 64, 128, 256
 $baseImage = New-Object System.Drawing.Bitmap($iconPng)
 $blobs = @()
 foreach ($size in $sizes) {
     $scaled = Get-ScaledBitmap $baseImage $size
-    $ms = New-Object System.IO.MemoryStream
-    $scaled.Save($ms, $PngFormat)
-    $blobs += , $ms.ToArray()
-    $ms.Dispose()
+    if ($size -ge 256) {
+        $ms = New-Object System.IO.MemoryStream
+        $scaled.Save($ms, $PngFormat)
+        $blobs += , ([byte[]]$ms.ToArray())
+        $ms.Dispose()
+    } else {
+        $blobs += , ([byte[]](Get-DibBlob $scaled))
+    }
     $scaled.Dispose()
 }
 $baseImage.Dispose()
 
 $icoPath = Join-Path $OutDir 'app.ico'
-$fs = [System.IO.File]::Create($icoPath)
-$bw = New-Object System.IO.BinaryWriter($fs)
-$bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]$sizes.Count)
+$ms = New-Object System.IO.MemoryStream
+# ICONDIR
+$ms.Write([BitConverter]::GetBytes([uint16]0), 0, 2)
+$ms.Write([BitConverter]::GetBytes([uint16]1), 0, 2)
+$ms.Write([BitConverter]::GetBytes([uint16]$sizes.Count), 0, 2)
+# ICONDIRENTRY × n
 $offset = 6 + 16 * $sizes.Count
 for ($i = 0; $i -lt $sizes.Count; $i++) {
     $size = $sizes[$i]
     $dim = if ($size -ge 256) { [byte]0 } else { [byte]$size }
-    $bw.Write($dim); $bw.Write($dim)
-    $bw.Write([byte]0); $bw.Write([byte]0)
-    $bw.Write([uint16]1); $bw.Write([uint16]32)
-    $bw.Write([uint32]$blobs[$i].Length)
-    $bw.Write([uint32]$offset)
+    $entry = New-Object byte[] 16
+    $entry[0] = $dim
+    $entry[1] = $dim
+    $entry[2] = 0
+    $entry[3] = 0
+    [Array]::Copy([BitConverter]::GetBytes([uint16]1), 0, $entry, 4, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]32), 0, $entry, 6, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$blobs[$i].Length), 0, $entry, 8, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$offset), 0, $entry, 12, 4)
+    $ms.Write($entry, 0, 16)
     $offset += $blobs[$i].Length
 }
-foreach ($blob in $blobs) { $bw.Write($blob) }
-$bw.Flush(); $bw.Dispose(); $fs.Dispose()
+foreach ($blob in $blobs) { $ms.Write($blob, 0, $blob.Length) }
+[System.IO.File]::WriteAllBytes($icoPath, $ms.ToArray())
+$ms.Dispose()
 "wrote $icoPath ($((Get-Item $icoPath).Length) bytes)"

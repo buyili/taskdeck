@@ -130,13 +130,26 @@ pub fn status() -> State {
     State::Missing
 }
 
+/// 写进 `Icon` 的图标位置。
+///
+/// 只写带引号的 exe 路径（0.3.14～0.3.18 早期）时资源管理器解析不出图标，菜单项前面是空的；
+/// 必须写成「路径 + 逗号 + 图标序号」。路径带空格时只把路径本身引起来，`,0` 留在引号外面，
+/// 否则整串会被当成文件名的一部分。
+fn icon_value(exe: &str) -> String {
+    if exe.contains(' ') {
+        format!("\"{exe}\",0")
+    } else {
+        format!("{exe},0")
+    }
+}
+
 /// 注册（或更新）菜单项。失败时带上出错的子键和 reg.exe 的原话。
 pub fn install() -> Result<(), String> {
     let menu = current();
     let exe = exe_path();
     for (key, arg) in menu.scopes() {
         add_default(&key, menu.label).map_err(|err| format!("{key}：{err}"))?;
-        add_default(&format!("{key}\\Icon"), &format!("\"{exe}\""))
+        add_default(&format!("{key}\\Icon"), &icon_value(&exe))
             .map_err(|err| format!("{key}\\Icon：{err}"))?;
         add_default(&format!("{key}\\command"), &command_line(&exe, arg))
             .map_err(|err| format!("{key}\\command：{err}"))?;
@@ -362,6 +375,17 @@ mod tests {
         assert_eq!(
             command_line(r"C:\Program Files\TaskDeck\taskdeck.exe", "%1"),
             r#""C:\Program Files\TaskDeck\taskdeck.exe" --add "%1""#
+        );
+    }
+
+    #[test]
+    fn icon_value_keeps_index_outside_quotes() {
+        // 无空格：路径,0，不加引号
+        assert_eq!(icon_value(r"D:\App\taskdeck.exe"), r"D:\App\taskdeck.exe,0");
+        // 有空格：只引路径，,0 在引号外
+        assert_eq!(
+            icon_value(r"C:\Program Files\TaskDeck\taskdeck.exe"),
+            r#""C:\Program Files\TaskDeck\taskdeck.exe",0"#
         );
     }
 
