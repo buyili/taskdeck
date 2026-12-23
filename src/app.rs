@@ -139,6 +139,77 @@ enum RowAction {
     Remove,
 }
 
+/// 菜单里的一项；`action` 为 `None` 表示分隔线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowMenuEntry {
+    label: &'static str,
+    action: Option<RowAction>,
+    danger: bool,
+    disabled: bool,
+}
+
+/// 某一行该出哪些菜单项。抽成纯函数，菜单内容（顺序、禁用、红字）才能单测。
+fn row_menu(container: bool, implicit: bool, collapsed: bool) -> Vec<RowMenuEntry> {
+    let mut entries = vec![
+        RowMenuEntry {
+            label: "打开目录",
+            action: Some(RowAction::OpenDir),
+            danger: false,
+            disabled: false,
+        },
+        RowMenuEntry {
+            label: "复制路径",
+            action: Some(RowAction::CopyPath),
+            danger: false,
+            disabled: false,
+        },
+        RowMenuEntry {
+            label: "",
+            action: None,
+            danger: false,
+            disabled: false,
+        },
+        // 分组带出来的子工程不写配置，改名和单独移除都无从下手
+        RowMenuEntry {
+            label: "修改显示名…",
+            action: Some(RowAction::Rename),
+            danger: false,
+            disabled: implicit,
+        },
+        RowMenuEntry {
+            label: "重新识别",
+            action: Some(RowAction::Redetect),
+            danger: false,
+            disabled: false,
+        },
+    ];
+    if container {
+        entries.push(RowMenuEntry {
+            label: if collapsed { "展开分组" } else { "折叠分组" },
+            action: Some(RowAction::Toggle),
+            danger: false,
+            disabled: false,
+        });
+    }
+    entries.push(RowMenuEntry {
+        label: "",
+        action: None,
+        danger: false,
+        disabled: false,
+    });
+    entries.push(RowMenuEntry {
+        label: if implicit {
+            "移除（随父目录一起）"
+        } else {
+            "移除工程"
+        },
+        action: Some(RowAction::Remove),
+        danger: true,
+        disabled: implicit,
+    });
+    entries
+}
+
 impl TaskDeck {
     pub fn new(saved: Saved, initial: Vec<PathBuf>, incoming: Receiver<PathBuf>) -> Self {
         let mut app = TaskDeck {
@@ -943,38 +1014,18 @@ impl TaskDeck {
             self.selected = Some(index);
         }
         let chosen = ui.context_menu(&response).children(|ui| {
-            if ui.menu_item("打开目录").clicked() {
-                return Some(RowAction::OpenDir);
-            }
-            if ui.menu_item("复制路径").clicked() {
-                return Some(RowAction::CopyPath);
-            }
-            ui.menu_separator();
-            if ui.menu_item("修改显示名…").disabled(implicit).clicked() {
-                return Some(RowAction::Rename);
-            }
-            if ui.menu_item("重新识别").clicked() {
-                return Some(RowAction::Redetect);
-            }
-            if container {
-                // 容器行：折叠状态就摆在菜单里，和点行本身等效
-                let label = if row.toggle.unwrap_or(false) {
-                    "展开分组"
-                } else {
-                    "折叠分组"
+            for entry in row_menu(container, implicit, row.toggle.unwrap_or(false)) {
+                let Some(action) = entry.action else {
+                    ui.menu_separator();
+                    continue;
                 };
-                if ui.menu_item(label).clicked() {
-                    return Some(RowAction::Toggle);
+                let mut item = ui.menu_item(entry.label).disabled(entry.disabled);
+                if entry.danger {
+                    item = item.danger();
                 }
-            }
-            ui.menu_separator();
-            let remove = if implicit {
-                "移除（随父目录一起）"
-            } else {
-                "移除工程"
-            };
-            if ui.menu_item(remove).danger().disabled(implicit).clicked() {
-                return Some(RowAction::Remove);
+                if item.clicked() {
+                    return Some(action);
+                }
             }
             None
         });
@@ -2365,6 +2416,61 @@ fn unused_align() -> Align {
 mod tests {
     use super::*;
     use crate::model::FlutterPlatforms;
+
+    #[test]
+    fn row_menu_puts_remove_last_and_in_red() {
+        let entries = row_menu(false, false, false);
+        let actions: Vec<_> = entries.iter().filter_map(|entry| entry.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                RowAction::OpenDir,
+                RowAction::CopyPath,
+                RowAction::Rename,
+                RowAction::Redetect,
+                RowAction::Remove,
+            ]
+        );
+        // 普通工程行没有折叠项；移除是最后一项、红字、可点
+        let last = entries.last().expect("至少一项");
+        assert_eq!(last.label, "移除工程");
+        assert!(last.danger);
+        assert!(!last.disabled);
+        // 移除前面有一条分隔线
+        assert_eq!(entries[entries.len() - 2].action, None);
+    }
+
+    #[test]
+    fn row_menu_disables_rename_and_remove_for_implicit_children() {
+        let entries = row_menu(false, true, false);
+        let rename = entries
+            .iter()
+            .find(|entry| entry.action == Some(RowAction::Rename))
+            .expect("有改名项");
+        assert!(rename.disabled);
+        let remove = entries.last().expect("至少一项");
+        assert_eq!(remove.label, "移除（随父目录一起）");
+        assert!(remove.disabled);
+    }
+
+    #[test]
+    fn only_container_rows_get_a_toggle_item() {
+        assert!(row_menu(false, false, false)
+            .iter()
+            .all(|entry| entry.action != Some(RowAction::Toggle)));
+        let collapsed = row_menu(true, false, true);
+        let toggle = collapsed
+            .iter()
+            .find(|entry| entry.action == Some(RowAction::Toggle))
+            .expect("容器行有折叠项");
+        assert_eq!(toggle.label, "展开分组");
+        let expanded = row_menu(true, false, false);
+        let toggle = expanded
+            .iter()
+            .find(|entry| entry.action == Some(RowAction::Toggle))
+            .expect("容器行有折叠项");
+        assert_eq!(toggle.label, "折叠分组");
+    }
 
     #[test]
     fn nearest_existing_dir_walks_up_to_an_existing_folder() {

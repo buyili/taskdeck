@@ -93,29 +93,53 @@ pub fn idle() -> Receiver<PathBuf> {
 
 #[cfg(windows)]
 fn bring_to_front() {
-    use std::sync::OnceLock;
-
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetWindowTextLengthW(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn SwitchToThisWindow(hwnd: isize, alt: i32);
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
     }
 
-    static TITLE: OnceLock<Vec<u16>> = OnceLock::new();
-    let title = TITLE.get_or_init(|| {
-        let mut title = crate::version::title().encode_utf16().collect::<Vec<u16>>();
-        title.push(0);
-        title
-    });
-    // 主实例的窗口标题含版本号，和本进程一致。
-    std::thread::spawn(move || unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd != 0 {
-            // SW_RESTORE = 9：最小化的窗口先还原
-            ShowWindow(hwnd, 9);
-            SetForegroundWindow(hwnd);
+    // 按标题找窗口太脆（标题里带版本号，改个文案就找不到），直接认自己进程的第一个可见窗口。
+    extern "system" fn first_visible(hwnd: isize, out: isize) -> i32 {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let mine = pid == GetCurrentProcessId();
+            let visible = IsWindowVisible(hwnd) != 0;
+            let titled = GetWindowTextLengthW(hwnd) > 0;
+            // 只要带标题栏的窗口：IME、MSCTFIME 这些隐藏辅助窗口也是本进程的，会抢在前面
+            let caption = GetWindowLongW(hwnd, -16) & 0x00C0_0000 != 0;
+            if mine && visible && titled && caption {
+                *(out as *mut isize) = hwnd;
+                return 0; // 找到一个就停
+            }
+            1
         }
+    }
+
+    std::thread::spawn(move || unsafe {
+        let mut found: isize = 0;
+        EnumWindows(first_visible, &mut found as *mut isize as isize);
+        if found == 0 {
+            return;
+        }
+        if IsIconic(found) != 0 {
+            ShowWindow(found, 9); // SW_RESTORE
+        }
+        SetForegroundWindow(found);
+        // 前台锁（Windows 不允许后台进程抢焦点）会让上面那步无效，这个更宽松
+        SwitchToThisWindow(found, 1);
     });
 }
 

@@ -174,8 +174,8 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 ```powershell
 # 1. 先改 Cargo.toml 的 version，提交推送
 # 2. 打 tag 推上去，CI 自动构建并发布
-git tag v0.3.16
-git push origin v0.3.16
+git tag v0.3.17
+git push origin v0.3.17
 ```
 
 - tag 必须和 `Cargo.toml` 的版本一致，不一致时 workflow 会在第一步就失败，避免发出「版本号对不上」的包。
