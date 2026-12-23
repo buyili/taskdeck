@@ -10,6 +10,7 @@ use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, Shortcut, Styl
 
 use crate::detector;
 use crate::env::{self, EnvReport};
+use crate::icons::KindIcons;
 use crate::install;
 use crate::model::{self, Project, ProjectKind, TaskAction};
 use crate::runner::{self, RunEvent};
@@ -93,6 +94,8 @@ pub struct TaskDeck {
     settings_open: bool,
     /// 打开设置时扫一遍机器上的 dotnet，列表存下来给界面用。
     dotnet_candidates: Vec<env::DotnetCandidate>,
+    /// 工程类型图标，只在启动时解码一次。
+    icons: KindIcons,
 }
 
 impl TaskDeck {
@@ -122,6 +125,7 @@ impl TaskDeck {
             dotnet_path: saved.dotnet_path.as_deref().map(PathBuf::from),
             settings_open: false,
             dotnet_candidates: Vec::new(),
+            icons: KindIcons::load(),
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
@@ -598,7 +602,8 @@ impl TaskDeck {
         };
         let name = project.display_name.clone();
         let path = project.path.display().to_string();
-        let kind = project.kind.label();
+        let kind_label = project.kind.label();
+        let kind_icon = self.icons.get(project.kind).cloned();
         let dot = self.dot_color(index, theme);
         let background = if selected {
             theme.background.mix(theme.accent, 0.16)
@@ -619,7 +624,14 @@ impl TaskDeck {
             .hover(|style| style.bg(theme.muted))
             .children_with_response(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text(kind).text_sm().text_color(theme.muted_foreground);
+                    match &kind_icon {
+                        Some(bitmap) => {
+                            ui.image(bitmap).size(18.0, 18.0).alt(kind_label);
+                        }
+                        None => {
+                            ui.text(kind_label).text_sm().text_color(theme.muted_foreground);
+                        }
+                    }
                     ui.text(name.clone()).text_color(theme.foreground);
                     ui.spacer();
                     ui.text("●").text_color(dot);
@@ -670,6 +682,8 @@ impl TaskDeck {
         let Some(project) = self.projects.get(index).cloned() else {
             return;
         };
+        let kind_icon = self.icons.get(project.kind).cloned();
+        let kind_label = project.kind.label();
 
         ui.column()
             .w_fill()
@@ -679,9 +693,10 @@ impl TaskDeck {
             .bg(theme.background)
             .children(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text(project.kind.label())
-                        .text_sm()
-                        .text_color(theme.muted_foreground);
+                    if let Some(bitmap) = &kind_icon {
+                        ui.image(bitmap).size(20.0, 20.0).alt(kind_label);
+                    }
+                    ui.text(kind_label).text_sm().text_color(theme.muted_foreground);
                     ui.text(project.display_name.clone()).text_color(theme.foreground);
                 });
                 ui.text(project.path.display().to_string())

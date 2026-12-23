@@ -19,7 +19,8 @@ TaskDeck/
 ├── assets/
 │   ├── icon-source.png    图标源图（透明底，1536×1536）
 │   ├── icon.png           512×512，窗口图标
-│   └── app.ico            16/24/32/48/64/128/256，exe 与安装包图标
+│   ├── app.ico            16/24/32/48/64/128/256，exe 与安装包图标
+│   └── icons/             工程类型图标 64×64：android / flutter / dotnet / unknown
 ├── docs/
 │   ├── spec.md            功能规格说明书
 │   ├── ui-wireframe.md    界面线框图
@@ -33,6 +34,7 @@ TaskDeck/
     ├── main.rs      程序入口、窗口参数与窗口图标
     ├── app.rs       三栏布局、状态与交互
     ├── model.rs     工程、模块、动作与命令模板
+    ├── icons.rs     工程类型图标（内嵌 PNG 解码，启动时一次）
     ├── detector.rs  工程识别（特征文件 + 模块扫描 + 子目录下探）
     ├── env.rs       环境检测（wrapper / java / flutter / adb / SDK）
     ├── runner.rs    子进程启动、输出回传、进程树中止
@@ -136,6 +138,7 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 ## 已实现
 
 - 工程管理：添加（文件夹选择器）、移除、刷新识别、搜索过滤
+- 类型图标：左栏每个工程名前面是类型图标，不再占位显示「Android」「C#」文字——Android 用绿色机器人头、Flutter 用蓝色双斜杠、C# 用紫色 `C#`、未识别目录用灰色问号；图标是 64×64 PNG（`assets/icons/`），`include_bytes!` 内嵌进 exe、启动时解码一次，详情区标题同样带图标并保留类型文字
 - 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），再是 C#/.NET（目录里有 `.csproj`，没有就退回 `.sln`），其余标记未知。根目录特征文件不全时会**下探一层子目录**：像 `NotifyBridge\AndroidApp`、`NotifyBridge\WindowsReceiver` 这种「一个仓库里并排放 Android 与 C# 工程」的布局，直接把子目录当作构建根；子目录里有多个可识别工程时按移动端优先挑一个（同档多个才提示用户单独添加），并列出其它子工程供单独添加
 - 多模块 Android：解析 settings.gradle 的 include，按 `com.android.application` 标记可安装模块，界面可切换目标模块
 - 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行 / 编译 APK / 编译 AAB）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release），Library 模块自动隐藏安装类按钮

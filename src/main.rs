@@ -5,6 +5,7 @@
 mod app;
 mod detector;
 mod env;
+mod icons;
 mod install;
 mod model;
 mod runner;
