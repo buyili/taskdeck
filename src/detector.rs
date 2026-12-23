@@ -111,11 +111,9 @@ fn scan_modules(root: &Path) -> Vec<Module> {
 
     if names.is_empty() {
         // 单模块工程：根工程本身即模块。
-        let installable = ["build.gradle", "build.gradle.kts"].iter().any(|file| {
-            fs::read_to_string(root.join(file))
-                .map(|text| text.contains("com.android.application"))
-                .unwrap_or(false)
-        });
+        let installable = ["build.gradle", "build.gradle.kts"]
+            .iter()
+            .any(|file| is_application(&root.join(file)));
         return vec![Module {
             name: ":".to_string(),
             installable,
@@ -126,12 +124,21 @@ fn scan_modules(root: &Path) -> Vec<Module> {
         .into_iter()
         .map(|name| {
             let dir = root.join(name.trim_start_matches(':').replace(':', "/"));
-            let installable = ["build.gradle", "build.gradle.kts"].iter().any(|file| {
-                fs::read_to_string(dir.join(file))
-                    .map(|text| text.contains("com.android.application"))
-                    .unwrap_or(false)
-            });
+            let installable = ["build.gradle", "build.gradle.kts"]
+                .iter()
+                .any(|file| is_application(&dir.join(file)));
             Module { name, installable }
         })
         .collect()
+}
+
+/// 判断模块是否应用了 application 插件。
+/// 兼容三种写法：`com.android.application`、版本目录别名 `alias(libs.plugins.android.application)`、以及 `applicationId`。
+fn is_application(build_file: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(build_file) else {
+        return false;
+    };
+    ["com.android.application", "android.application", "applicationId"]
+        .iter()
+        .any(|marker| text.contains(marker))
 }

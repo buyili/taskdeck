@@ -92,7 +92,7 @@ V1.0 不读取 tasks.json，原因有三：该文件允许注释、自定义变�
 
 ### 4.4 多模块 Android 工程
 
-解析 settings.gradle / settings.gradle.kts 的 include 声明得到模块列表，再检查各模块构建脚本是否应用 `com.android.application` 插件。应用该插件的模块为可安装模块，其余（library、dynamic-feature）只保留编译类动作。界面在工程卡片内提供模块下拉框：只有一个可安装模块时默认选中，多个时全列出并记忆用户选择。
+解析 settings.gradle / settings.gradle.kts 的 include 声明得到模块列表，再检查各模块构建脚本是否应用 `com.android.application` 插件。判定同时兼容三种写法：`com.android.application`、版本目录别名 `alias(libs.plugins.android.application)`（按 `android.application` 子串匹配）、以及显式声明 `applicationId`（部分工程把插件别名简写为 `alias(libs.plugins.android)`）。命中任一条即视为可安装模块，其余（library、dynamic-feature）只保留编译类动作。界面在工程卡片内提供模块下拉框：只有一个可安装模块时默认选中，多个时全列出并记忆用户选择。
 
 ### 4.5 识别失败处理
 

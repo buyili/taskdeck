@@ -14,6 +14,8 @@ use crate::runner::{self, RunEvent};
 use crate::store::{self, Saved, SavedProject};
 
 const LOG_LIMIT: usize = 5000;
+/// 中止后等待退出事件的兜底时长。
+const ABORT_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -50,6 +52,7 @@ pub struct TaskDeck {
     logs: Vec<LogLine>,
     running: Option<Running>,
     aborting: bool,
+    abort_at: Option<Instant>,
     outcome: HashMap<String, Outcome>,
     left_width: f32,
     console_height: f32,
@@ -70,6 +73,7 @@ impl TaskDeck {
             logs: Vec::new(),
             running: None,
             aborting: false,
+            abort_at: None,
             outcome: HashMap::new(),
             left_width: saved.left_width,
             console_height: saved.console_height,
@@ -216,6 +220,7 @@ impl TaskDeck {
                     rx,
                 });
                 self.aborting = false;
+                self.abort_at = None;
                 self.status_line = format!("{} 已启动", action.label());
             }
             Err(error) => {
@@ -226,15 +231,38 @@ impl TaskDeck {
     }
 
     fn stop_running(&mut self) {
-        if let Some(run) = self.running.take() {
-            runner::stop(run.pid);
-            self.push_log(Tone::Warn, format!("已请求中止 {}", run.action.label()));
-            self.outcome.insert(run.project, Outcome::Aborted);
+        let pending = self
+            .running
+            .as_ref()
+            .map(|run| (run.pid, run.action.label(), run.project.clone()));
+        if let Some((pid, label, project)) = pending {
+            runner::stop(pid);
+            self.push_log(Tone::Warn, format!("已请求中止 {label}"));
+            self.status_line = format!("{label} 正在中止");
+            self.outcome.insert(project, Outcome::Aborted);
         }
         self.aborting = true;
+        self.abort_at = Some(Instant::now());
+    }
+
+    /// 中止后迟迟收不到退出事件时的兜底：清掉运行态，避免界面停在“正在中止”。
+    fn settle_abort(&mut self) {
+        let Some(at) = self.abort_at else { return };
+        if at.elapsed() < ABORT_TIMEOUT {
+            return;
+        }
+        if let Some(run) = self.running.take() {
+            let text = format!("{} 已中止", run.action.label());
+            self.push_log(Tone::Warn, text.clone());
+            self.status_line = text;
+            self.outcome.insert(run.project, Outcome::Aborted);
+        }
+        self.aborting = false;
+        self.abort_at = None;
     }
 
     fn poll(&mut self) {
+        self.settle_abort();
         let Some(run) = self.running.as_mut() else {
             return;
         };
