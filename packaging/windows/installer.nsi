@@ -224,6 +224,7 @@ Section "Uninstall"
   DeleteRegKey HKLM "Software\${APPID}"
 
   ; 资源管理器右键菜单项写在 HKCU，卸载时顺手删掉（没注册过也无害）
+  DeleteRegKey HKCU "Software\Classes\*\shell\${APPID}"
   DeleteRegKey HKCU "Software\Classes\Directory\shell\${APPID}"
   DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\${APPID}"
 

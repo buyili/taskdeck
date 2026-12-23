@@ -2,10 +2,16 @@
 //!
 //! 菜单项注册在 HKCU 下，不需要管理员权限：
 //!
-//! | 右键位置 | 注册表位置 | 传进来的目录 |
+//! | 右键位置 | 注册表位置 | 传进来的路径 |
 //! | --- | --- | --- |
-//! | 文件夹本身 | `HKCU\Software\Classes\Directory\shell\<key>` | `%1` |
-//! | 文件夹里的空白处 | `HKCU\Software\Classes\Directory\Background\shell\<key>` | `%V` |
+//! | 任意文件 | `HKCU\Software\Classes\*\shell\<key>` | `%1` |
+//!
+//! `command` 里留 `%1`，Shell 把被右键的文件路径替换进去；程序拿这个路径找工程目录——
+//! 本身是目录就用它，是文件就从它所在目录往上找最近的可识别工程根（右键 `src\main.rs`
+//! 也能落到 `Cargo.toml` 那一层）。
+//!
+//! 0.3.14 曾写在 `Directory` / `Directory\Background` 两处，安装和卸载时会顺手删掉那两处
+//! 旧项，免得机器上留两份菜单。
 //!
 //! Debug 与 Release 用不同的 key，能共存、互不覆盖：
 //!
@@ -14,13 +20,17 @@
 //! | Debug | `TaskDeck_Debug` | 用 TaskDeck (Debug) 打开 |
 //! | Release | `TaskDeck` | 用 TaskDeck 打开 |
 //!
-//! 命令带 `--add "%1"`；被点目录不在列表里就加进去，已经在列表里就选中它。
+//! 被点的路径不在列表里就加进去，已经在列表里就选中它。
 //! 实现走 `reg.exe`（与 ADBTools 一致），子进程带 `CREATE_NO_WINDOW`，不会闪黑框。
 
 use std::process::{Command, Stdio};
 
-/// 右键对象与它传给程序的占位符。
-const SCOPES: [(&str, &str); 2] = [("Directory", "%1"), ("Directory\\Background", "%V")];
+/// 右键对象：所有文件类型。
+const SCOPE: &str = "*";
+/// 传给程序的占位符：被右键的路径。
+const PLACEHOLDER: &str = "%1";
+/// 0.3.14 用过、之后不再写的两处旧位置。
+const LEGACY_SCOPES: [&str; 2] = ["Directory", "Directory\\Background"];
 
 /// 当前构建模式对应的 key 与文案。
 pub struct Menu {
@@ -47,24 +57,28 @@ pub const fn current() -> Menu {
 }
 
 impl Menu {
-    /// 主菜单项（右键文件夹）的注册表路径，带 `HKEY_CURRENT_USER\` 前缀。
+    /// 菜单项的注册表路径（`*\shell`，所有文件类型），带 `HKEY_CURRENT_USER\` 前缀。
     pub fn reg_path(&self) -> String {
+        self.path_for(SCOPE)
+    }
+
+    fn path_for(&self, scope: &str) -> String {
         format!(
-            "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\{}",
+            "HKEY_CURRENT_USER\\Software\\Classes\\{scope}\\shell\\{}",
             self.key
         )
     }
 
-    /// 要写的每一处菜单项：注册表路径 + 该处传给程序的占位符。
+    /// 要写的菜单项：注册表路径 + 传给程序的占位符。
     pub fn scopes(&self) -> Vec<(String, &'static str)> {
-        SCOPES
+        vec![(self.reg_path(), PLACEHOLDER)]
+    }
+
+    /// 0.3.14 写在 `Directory` 下的旧项，安装 / 卸载时清掉。
+    fn legacy_paths(&self) -> Vec<String> {
+        LEGACY_SCOPES
             .iter()
-            .map(|(scope, arg)| {
-                (
-                    format!("HKEY_CURRENT_USER\\Software\\Classes\\{scope}\\shell\\{}", self.key),
-                    *arg,
-                )
-            })
+            .map(|scope| self.path_for(scope))
             .collect()
     }
 }
@@ -104,7 +118,7 @@ fn command_line(exe: &str, arg: &str) -> String {
     format!("\"{exe}\" --add \"{arg}\"")
 }
 
-/// 查当前构建模式菜单项的注册状态（以右键文件夹那一处为准）。
+/// 查当前构建模式菜单项的注册状态（以 `*\shell` 那处为准）。
 pub fn status() -> State {
     let menu = current();
     if let Some(command) = read_default(&format!("{}\\command", menu.reg_path())) {
@@ -118,10 +132,16 @@ pub fn status() -> State {
     State::Missing
 }
 
-/// 注册（或更新）两处菜单项。失败时带上出错的子键和 reg.exe 的原话。
+/// 注册（或更新）菜单项。失败时带上出错的子键和 reg.exe 的原话。
 pub fn install() -> Result<(), String> {
     let menu = current();
     let exe = exe_path();
+    // 0.3.14 写在 Directory 下，先把那两处搬走，免得右键里出现两个 TaskDeck
+    for legacy in menu.legacy_paths() {
+        if exists(&legacy) {
+            let _ = run_reg(&["delete", &legacy, "/f"]);
+        }
+    }
     for (key, arg) in menu.scopes() {
         add_default(&key, menu.label).map_err(|err| format!("{key}：{err}"))?;
         add_default(&format!("{key}\\Icon"), &format!("\"{exe}\""))
@@ -132,11 +152,12 @@ pub fn install() -> Result<(), String> {
     Ok(())
 }
 
-/// 删掉整棵菜单项子树；没装过也算成功。
+/// 删掉整棵菜单项子树（含 0.3.14 的旧位置）；没装过也算成功。
 pub fn uninstall() -> Result<(), String> {
     let menu = current();
     let mut errors = Vec::new();
-    for (key, _) in menu.scopes() {
+    let keys = menu.scopes().into_iter().map(|(key, _)| key).chain(menu.legacy_paths());
+    for key in keys {
         if !exists(&key) {
             continue;
         }
@@ -284,7 +305,7 @@ mod tests {
         assert!(menu.label.contains("用 TaskDeck"));
         assert!(menu
             .reg_path()
-            .starts_with("HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\TaskDeck"));
+            .starts_with("HKEY_CURRENT_USER\\Software\\Classes\\*\\shell\\TaskDeck"));
         if cfg!(debug_assertions) {
             assert_eq!(menu.key, "TaskDeck_Debug");
         } else {
@@ -293,13 +314,16 @@ mod tests {
     }
 
     #[test]
-    fn two_scopes_carry_the_right_placeholder() {
-        let scopes = current().scopes();
-        assert_eq!(scopes.len(), 2);
-        assert!(scopes[0].0.contains("\\Directory\\shell\\"));
+    fn one_scope_under_any_file() {
+        let menu = current();
+        let scopes = menu.scopes();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].0, menu.reg_path());
         assert_eq!(scopes[0].1, "%1");
-        assert!(scopes[1].0.contains("\\Directory\\Background\\shell\\"));
-        assert_eq!(scopes[1].1, "%V");
+        // 0.3.14 的旧位置仍在清理名单里
+        assert_eq!(menu.legacy_paths().len(), 2);
+        assert!(menu.legacy_paths()[0].contains("\\Directory\\shell\\"));
+        assert!(menu.legacy_paths()[1].contains("\\Directory\\Background\\shell\\"));
     }
 
     #[test]
@@ -344,9 +368,13 @@ mod tests {
         assert!(state.installed());
         assert!(!state.stale(&exe_path()), "装好之后不该是过期状态");
         assert!(state.stale("C:\\nowhere\\other.exe"));
-        // 文件夹空白处那一处也要写进去
-        let background = &current().scopes()[1].0;
-        assert!(read_default(&format!("{background}\\command")).is_some());
+        // command 落在 *\shell 下，且带 --add "%1"
+        let command = read_default(&format!("{}\\command", current().reg_path())).expect("command");
+        assert!(command.ends_with("--add \"%1\""));
+        // 顺手验证旧位置被清干净
+        for legacy in current().legacy_paths() {
+            assert!(!exists(&legacy), "旧项该被删掉：{legacy}");
+        }
 
         uninstall().expect("移除");
         assert_eq!(status(), State::Missing);

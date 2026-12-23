@@ -1,6 +1,6 @@
 [package]
 name = "taskdeck"
-version = "0.3.14"
+version = "0.3.15"
 edition = "2021"
 description = "TaskDeck — Android / Flutter / C# / Rust 工程构建操作台，Rust + CPUI"
 authors = ["buyili"]
