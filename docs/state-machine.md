@@ -44,6 +44,11 @@
 | E_ProcessAborted | 进程被中止 |
 | E_AddProject | 添加工程 |
 | E_RemoveProject | 移除工程 |
+| E_OpenRowMenu | 左栏工程行右键 |
+| E_RowMenuAction | 选中右键菜单里的项（打开目录 / 复制路径 / 修改显示名 / 重新识别 / 折叠 / 移除） |
+| E_RenameProject | 修改显示名确认 |
+| E_IncomingDir | 资源管理器右键菜单转来的目录（第二个实例把路径交给已开的窗口） |
+| E_ShellMenuToggle | 设置里安装 / 更新 / 移除资源管理器右键菜单 |
 | E_AppStart | 启动加载配置 |
 
 ## 主流转路径
@@ -72,6 +77,11 @@
 
 7. 切换其他工程，原任务继续
    工程 A 保持 `P_Running`；工程 B 按识别结果进入对应状态；全局保持 `G_Running`
+
+8. 右键菜单转发目录（单实例）
+   `G_Idle / G_Running` → E_IncomingDir → 目录已在列表：选中该工程，状态行「已在列表中」；
+   不在列表：写入列表并识别（同 E_AddProject），状态行给出识别结果。窗口同时被拉到前台。
+   收路径时界面可能空闲未重绘，靠 `ui.waker()` 唤醒一帧再处理。
 
 ## 状态跳转表
 
@@ -126,6 +136,24 @@
 `Modal_Closed` → 打开设置 → `Modal_SettingsOpen`
 - 保存：写配置并重新环境校验，关闭弹窗
 - 取消：丢弃修改，关闭弹窗
+
+### 修改显示名
+
+`Modal_Closed` → E_RowMenuAction（修改显示名…）→ `Modal_RenameOpen`
+- 确认（回车 / 保存）：改 `display_name`（空则回退目录名）、写配置、关闭弹窗
+- 取消：不改动，关闭弹窗
+- 只能从顶层工程行打开；分组带出的子工程在菜单里是禁用项
+
+### 左栏右键菜单
+
+不是模态框：`ui.context_menu` 附着在行上，点菜单外、Esc 或选中任一项即关。
+选中项后按 E_RowMenuAction 分派，「移除工程」是菜单最后一项（红字），
+分组带出的子工程不可单独移除。
+
+### 资源管理器右键菜单
+
+不属于界面状态机：注册表项由 E_ShellMenuToggle 写入 / 删除，
+Windows 由它拉起 `taskdeck.exe --add "<目录>"`，之后走 E_IncomingDir / E_AddProject。
 
 ## 边界规则
 

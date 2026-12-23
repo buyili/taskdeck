@@ -223,6 +223,10 @@ Section "Uninstall"
   DeleteRegKey HKLM "${UNINST_KEY}"
   DeleteRegKey HKLM "Software\${APPID}"
 
+  ; 资源管理器右键菜单项写在 HKCU，卸载时顺手删掉（没注册过也无害）
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\${APPID}"
+  DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\${APPID}"
+
   ; 配置目录属于用户数据，卸载时不动它，只在界面上说明位置
   ${IfNot} ${Silent}
     MessageBox MB_OK|MB_ICONINFORMATION "$(MSG_KEEP_CONFIG)"

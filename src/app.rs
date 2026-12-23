@@ -12,9 +12,11 @@ use crate::detector;
 use crate::env::{self, EnvReport};
 use crate::icons::KindIcons;
 use crate::install;
+use crate::instance;
 use crate::model::{self, Project, ProjectKind, TaskAction};
 use crate::picker::{self, Picker};
 use crate::runner::{self, RunEvent};
+use crate::shell_menu;
 use crate::store::{self, Saved, SavedProject};
 use crate::update::{self, Release};
 use crate::version;
@@ -104,6 +106,16 @@ pub struct TaskDeck {
     icons: KindIcons,
     /// 左栏里折叠起来的目录 id（容器行）。
     collapsed: HashSet<String>,
+    /// 单实例收件箱：资源管理器右键菜单再开一个目录时，路径从这里进来。
+    incoming: Receiver<PathBuf>,
+    /// 界面唤醒器已经交给 `instance`，之后来路径会主动跑一帧。
+    waker_attached: bool,
+    /// 资源管理器右键菜单的注册状态，启动时查一次（查一次要起一个 reg.exe）。
+    menu_state: shell_menu::State,
+    /// 「修改显示名」对话框。
+    rename_open: bool,
+    rename_name: String,
+    rename_index: Option<usize>,
 }
 
 /// 左栏树展开后的一行。
@@ -116,8 +128,19 @@ struct TreeRow {
     toggle: Option<bool>,
 }
 
+/// 左栏工程行右键菜单里的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowAction {
+    OpenDir,
+    CopyPath,
+    Rename,
+    Redetect,
+    Toggle,
+    Remove,
+}
+
 impl TaskDeck {
-    pub fn new(saved: Saved) -> Self {
+    pub fn new(saved: Saved, initial: Vec<PathBuf>, incoming: Receiver<PathBuf>) -> Self {
         let mut app = TaskDeck {
             projects: Vec::new(),
             selected: None,
@@ -148,6 +171,12 @@ impl TaskDeck {
             dotnet_candidates: Vec::new(),
             icons: KindIcons::load(),
             collapsed: HashSet::new(),
+            incoming,
+            waker_attached: false,
+            menu_state: shell_menu::status(),
+            rename_open: false,
+            rename_name: String::new(),
+            rename_index: None,
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
@@ -159,6 +188,10 @@ impl TaskDeck {
             .selected
             .as_deref()
             .and_then(|id| app.projects.iter().position(|p| p.id == id));
+        // 从资源管理器右键菜单点进来的目录，开局就排进列表
+        for path in initial {
+            app.add_project(path, String::new());
+        }
         app
     }
 
@@ -264,8 +297,14 @@ impl TaskDeck {
             self.status_line = format!("目录不存在：{}", path.display());
             return;
         }
-        if self.projects.iter().any(|p| p.path == path && !p.implicit) {
-            self.status_line = "该工程已在列表中".to_string();
+        // 已经在列表里：选中它就好，右键菜单再点一次同一个目录时不会加出第二份
+        if let Some(index) = self
+            .projects
+            .iter()
+            .position(|p| p.path == path && !p.implicit)
+        {
+            self.selected = Some(index);
+            self.status_line = format!("{} 已在列表中", name_of_path(&path));
             return;
         }
         let built = build_tree(path, name, None, None);
@@ -610,7 +649,16 @@ impl TaskDeck {
         }
     }
 
+    /// 收右键菜单转发进来的目录：加进列表并选中。
+    fn poll_incoming(&mut self) {
+        let dirs: Vec<PathBuf> = self.incoming.try_iter().collect();
+        for dir in dirs {
+            self.add_project(dir, String::new());
+        }
+    }
+
     fn poll(&mut self) {
+        self.poll_incoming();
         self.settle_abort();
         let Some(run) = self.running.as_mut() else {
             return;
@@ -820,6 +868,7 @@ impl TaskDeck {
         let kind_label = project.kind.label();
         let id = project.id.clone();
         let container = project.is_container();
+        let implicit = project.implicit;
         let child_count = project.child_count;
         let icon = if container {
             // 开合状态由文件夹图标本身表达：合上 / 盖子翘起
@@ -888,9 +937,81 @@ impl TaskDeck {
             self.persist();
         }
 
+        // 右键先选中，再出菜单。以前右键是「点一下就没」，手滑就丢工程，
+        // 现在删除放进菜单的最后一项。
         if response.secondary_clicked() {
             self.selected = Some(index);
-            self.remove_project(index);
+        }
+        let chosen = ui.context_menu(&response).children(|ui| {
+            if ui.menu_item("打开目录").clicked() {
+                return Some(RowAction::OpenDir);
+            }
+            if ui.menu_item("复制路径").clicked() {
+                return Some(RowAction::CopyPath);
+            }
+            ui.menu_separator();
+            if ui.menu_item("修改显示名…").disabled(implicit).clicked() {
+                return Some(RowAction::Rename);
+            }
+            if ui.menu_item("重新识别").clicked() {
+                return Some(RowAction::Redetect);
+            }
+            if container {
+                // 容器行：折叠状态就摆在菜单里，和点行本身等效
+                let label = if row.toggle.unwrap_or(false) {
+                    "展开分组"
+                } else {
+                    "折叠分组"
+                };
+                if ui.menu_item(label).clicked() {
+                    return Some(RowAction::Toggle);
+                }
+            }
+            ui.menu_separator();
+            let remove = if implicit {
+                "移除（随父目录一起）"
+            } else {
+                "移除工程"
+            };
+            if ui.menu_item(remove).danger().disabled(implicit).clicked() {
+                return Some(RowAction::Remove);
+            }
+            None
+        });
+        if let Some(Some(action)) = chosen {
+            self.row_action(ui, index, action);
+        }
+    }
+
+    /// 左栏右键菜单里的动作。
+    fn row_action(&mut self, ui: &mut Ui<'_>, index: usize, action: RowAction) {
+        let Some(project) = self.projects.get(index).cloned() else {
+            return;
+        };
+        match action {
+            RowAction::OpenDir => match reveal_dir(&project.path) {
+                Ok(opened) => self.status_line = format!("已打开 {}", opened.display()),
+                Err(error) => {
+                    self.push_log(Tone::Err, error.clone());
+                    self.status_line = error;
+                }
+            },
+            RowAction::CopyPath => {
+                let path = project.path.display().to_string();
+                ui.copy_text(path.clone());
+                self.status_line = format!("已复制路径 {path}");
+            }
+            RowAction::Rename => {
+                self.rename_index = Some(index);
+                self.rename_name = project.display_name.clone();
+                self.rename_open = true;
+            }
+            RowAction::Redetect => {
+                self.refresh(index);
+                self.status_line = format!("已重新识别 {}", project.display_name);
+            }
+            RowAction::Toggle => self.toggle_collapsed(&project.id),
+            RowAction::Remove => self.remove_project(index),
         }
     }
 
@@ -1411,6 +1532,8 @@ impl TaskDeck {
         let mut reset = false;
         let mut rescan = false;
         let mut choose: Option<PathBuf> = None;
+        let mut install_menu = false;
+        let mut remove_menu = false;
 
         let _ = ui.dialog("settings").title("设置").children(|ui| {
             ui.column().w(460.0).gap(9).children(|ui| {
@@ -1499,6 +1622,58 @@ impl TaskDeck {
                     }
                 }
 
+                ui.separator();
+                // 资源管理器右键菜单：注册 / 更新 / 移除，注册表写在 HKCU，不需要管理员
+                ui.text("资源管理器右键菜单")
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+                let exe = shell_menu::exe_path();
+                let stale = self.menu_state.stale(&exe);
+                let menu = shell_menu::current();
+                ui.text(format!("菜单项「{}」（{} 构建）", menu.label, menu.mode))
+                    .text_sm()
+                    .text_color(theme.foreground);
+                match &self.menu_state {
+                    shell_menu::State::Missing => {
+                        ui.text("未注册，右键文件夹里看不到 TaskDeck")
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
+                    shell_menu::State::Installed { path } => {
+                        let (text, color) = if stale {
+                            ("已注册，但指向别的 exe，建议更新", theme.warning)
+                        } else {
+                            ("已注册：右键文件夹或文件夹空白处可用", theme.muted_foreground)
+                        };
+                        ui.text(text).text_sm().text_color(color);
+                        if let Some(path) = path {
+                            ui.text(path.clone())
+                                .text_sm()
+                                .selectable()
+                                .text_color(theme.foreground);
+                        }
+                    }
+                }
+                ui.text(menu.reg_path())
+                    .text_sm()
+                    .selectable()
+                    .text_color(theme.muted_foreground);
+                ui.row().w_fill().gap(8).children(|ui| {
+                    if !self.menu_state.installed() {
+                        if ui.button("安装到右键菜单").small().primary().clicked() {
+                            install_menu = true;
+                        }
+                    } else {
+                        let label = if stale { "更新菜单项" } else { "重新注册" };
+                        if ui.button(label).small().clicked() {
+                            install_menu = true;
+                        }
+                        if ui.button("移除").small().danger().clicked() {
+                            remove_menu = true;
+                        }
+                    }
+                });
+
                 ui.row().w_fill().gap(8).children(|ui| {
                     if ui.button("选 dotnet.exe…").small().primary().clicked() {
                         pick = true;
@@ -1555,8 +1730,86 @@ impl TaskDeck {
             self.refresh_all_env();
             self.status_line = "dotnet 改回按 PATH 查找".to_string();
         }
+        if install_menu {
+            match shell_menu::install() {
+                Ok(()) => {
+                    self.menu_state = shell_menu::status();
+                    self.status_line = if self.menu_state.installed() {
+                        "右键菜单已注册：在资源管理器里右键文件夹即可".to_string()
+                    } else {
+                        "注册表写完了，但没读回菜单项，可能被安全软件拦了".to_string()
+                    };
+                }
+                Err(error) => {
+                    self.status_line = format!("注册右键菜单失败：{error}");
+                }
+            }
+        }
+        if remove_menu {
+            match shell_menu::uninstall() {
+                Ok(()) => {
+                    self.menu_state = shell_menu::status();
+                    self.status_line = "已移除右键菜单".to_string();
+                }
+                Err(error) => {
+                    self.status_line = format!("移除右键菜单失败：{error}");
+                }
+            }
+        }
         if close {
             ui.close_dialog("settings");
+        }
+    }
+
+    /// 修改显示名：只改列表里显示的 name，目录名不动，配置里存下来。
+    fn rename_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("rename") {
+            self.rename_index = None;
+            return;
+        }
+        let mut confirm = false;
+        let mut cancel = false;
+        let submitted = ui
+            .dialog("rename")
+            .title("修改显示名")
+            .children(|ui| {
+                ui.column().w(460.0).gap(10).children(|ui| {
+                    ui.text("显示名（留空则取目录名）").text_sm();
+                    let submitted = ui
+                        .text_input(&mut self.rename_name)
+                        .placeholder("例如 我的 App")
+                        .submitted();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("保存").primary().clicked() {
+                            confirm = true;
+                        }
+                    });
+                    submitted
+                })
+            })
+            .unwrap_or(false);
+
+        if confirm || submitted {
+            let typed = self.rename_name.trim().to_string();
+            if let Some(index) = self.rename_index {
+                if let Some(project) = self.projects.get(index) {
+                    let fallback = name_of_path(&project.path);
+                    let display = if typed.is_empty() { fallback } else { typed };
+                    self.status_line = format!("显示名改为 {display}");
+                    if let Some(project) = self.projects.get_mut(index) {
+                        project.display_name = display;
+                    }
+                    self.persist();
+                }
+            }
+            ui.close_dialog("rename");
+            self.rename_index = None;
+        } else if cancel {
+            ui.close_dialog("rename");
+            self.rename_index = None;
         }
     }
 
@@ -1572,11 +1825,18 @@ impl TaskDeck {
         if self.settings_open {
             self.settings_open = false;
             self.dotnet_candidates = env::dotnet_candidates();
+            // 设置里有右键菜单状态，打开时重查一次（可能刚从外部改动过）
+            self.menu_state = shell_menu::status();
             ui.open_dialog("settings");
+        }
+        if self.rename_open {
+            self.rename_open = false;
+            ui.open_dialog("rename");
         }
 
         self.update_dialog(ui);
         self.settings_dialog(ui);
+        self.rename_dialog(ui);
 
         if ui.is_dialog_open("add") {
             let mut confirm = false;
@@ -1921,6 +2181,11 @@ impl TaskDeck {
 
 impl App for TaskDeck {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 右键菜单转来的目录不靠定时轮询：把唤醒器交给单实例线程，来路径就跑一帧
+        if !self.waker_attached {
+            instance::set_waker(ui.waker());
+            self.waker_attached = true;
+        }
         ui.set_appearance(match self.dark {
             Some(true) => Appearance::Dark,
             Some(false) => Appearance::Light,
@@ -2131,7 +2396,7 @@ mod tests {
 
     /// 一个容器（两个子工程）+ 一个普通工程，按插入顺序摆好。
     fn demo_deck() -> TaskDeck {
-        let mut deck = TaskDeck::new(Saved::default());
+        let mut deck = TaskDeck::new(Saved::default(), Vec::new(), crate::instance::idle());
         deck.projects.push(demo_project(
             "d:\\repo\\bridge",
             ProjectKind::Unknown,

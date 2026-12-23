@@ -1,0 +1,354 @@
+//! Windows 资源管理器右键菜单「用 TaskDeck 打开」。
+//!
+//! 菜单项注册在 HKCU 下，不需要管理员权限：
+//!
+//! | 右键位置 | 注册表位置 | 传进来的目录 |
+//! | --- | --- | --- |
+//! | 文件夹本身 | `HKCU\Software\Classes\Directory\shell\<key>` | `%1` |
+//! | 文件夹里的空白处 | `HKCU\Software\Classes\Directory\Background\shell\<key>` | `%V` |
+//!
+//! Debug 与 Release 用不同的 key，能共存、互不覆盖：
+//!
+//! | 构建 | key | 菜单文案 |
+//! | --- | --- | --- |
+//! | Debug | `TaskDeck_Debug` | 用 TaskDeck (Debug) 打开 |
+//! | Release | `TaskDeck` | 用 TaskDeck 打开 |
+//!
+//! 命令带 `--add "%1"`；被点目录不在列表里就加进去，已经在列表里就选中它。
+//! 实现走 `reg.exe`（与 ADBTools 一致），子进程带 `CREATE_NO_WINDOW`，不会闪黑框。
+
+use std::process::{Command, Stdio};
+
+/// 右键对象与它传给程序的占位符。
+const SCOPES: [(&str, &str); 2] = [("Directory", "%1"), ("Directory\\Background", "%V")];
+
+/// 当前构建模式对应的 key 与文案。
+pub struct Menu {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// `Debug` / `Release`，给界面展示用。
+    pub mode: &'static str,
+}
+
+pub const fn current() -> Menu {
+    if cfg!(debug_assertions) {
+        Menu {
+            key: "TaskDeck_Debug",
+            label: "用 TaskDeck (Debug) 打开",
+            mode: "Debug",
+        }
+    } else {
+        Menu {
+            key: "TaskDeck",
+            label: "用 TaskDeck 打开",
+            mode: "Release",
+        }
+    }
+}
+
+impl Menu {
+    /// 主菜单项（右键文件夹）的注册表路径，带 `HKEY_CURRENT_USER\` 前缀。
+    pub fn reg_path(&self) -> String {
+        format!(
+            "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\{}",
+            self.key
+        )
+    }
+
+    /// 要写的每一处菜单项：注册表路径 + 该处传给程序的占位符。
+    pub fn scopes(&self) -> Vec<(String, &'static str)> {
+        SCOPES
+            .iter()
+            .map(|(scope, arg)| {
+                (
+                    format!("HKEY_CURRENT_USER\\Software\\Classes\\{scope}\\shell\\{}", self.key),
+                    *arg,
+                )
+            })
+            .collect()
+    }
+}
+
+/// 菜单项的注册状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    /// 没注册。
+    Missing,
+    /// 已注册；`path` 是注册表里那个 exe，`None` 表示键在但 command 空。
+    Installed { path: Option<String> },
+}
+
+impl State {
+    pub fn installed(&self) -> bool {
+        matches!(self, State::Installed { .. })
+    }
+
+    /// 已注册的 exe 和当前 exe 不是同一个 → 建议更新（exe 被挪走了或换了构建）。
+    pub fn stale(&self, exe: &str) -> bool {
+        match self {
+            State::Installed { path: Some(path) } => !path.eq_ignore_ascii_case(exe),
+            _ => false,
+        }
+    }
+}
+
+/// 当前 exe 的绝对路径。
+pub fn exe_path() -> String {
+    std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+/// 写进 `command` 的整条命令行。
+fn command_line(exe: &str, arg: &str) -> String {
+    format!("\"{exe}\" --add \"{arg}\"")
+}
+
+/// 查当前构建模式菜单项的注册状态（以右键文件夹那一处为准）。
+pub fn status() -> State {
+    let menu = current();
+    if let Some(command) = read_default(&format!("{}\\command", menu.reg_path())) {
+        return State::Installed {
+            path: quoted_path(&command),
+        };
+    }
+    if read_default(&menu.reg_path()).is_some() {
+        return State::Installed { path: None };
+    }
+    State::Missing
+}
+
+/// 注册（或更新）两处菜单项。失败时带上出错的子键和 reg.exe 的原话。
+pub fn install() -> Result<(), String> {
+    let menu = current();
+    let exe = exe_path();
+    for (key, arg) in menu.scopes() {
+        add_default(&key, menu.label).map_err(|err| format!("{key}：{err}"))?;
+        add_default(&format!("{key}\\Icon"), &format!("\"{exe}\""))
+            .map_err(|err| format!("{key}\\Icon：{err}"))?;
+        add_default(&format!("{key}\\command"), &command_line(&exe, arg))
+            .map_err(|err| format!("{key}\\command：{err}"))?;
+    }
+    Ok(())
+}
+
+/// 删掉整棵菜单项子树；没装过也算成功。
+pub fn uninstall() -> Result<(), String> {
+    let menu = current();
+    let mut errors = Vec::new();
+    for (key, _) in menu.scopes() {
+        if !exists(&key) {
+            continue;
+        }
+        let (code, output) = run_reg(&["delete", &key, "/f"]);
+        if code != 0 {
+            errors.push(format!("{key}：{}", output.trim()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("reg delete 失败：{}", errors.join("；")))
+    }
+}
+
+/// 键或它的 `command` 子键在不在。
+fn exists(key: &str) -> bool {
+    read_default(key).is_some() || read_default(&format!("{key}\\command")).is_some()
+}
+
+/// 写一个子键的默认值。
+fn add_default(key: &str, value: &str) -> Result<(), String> {
+    let (code, output) = run_reg(&["add", key, "/ve", "/t", "REG_SZ", "/d", value, "/f"]);
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("reg add 退出码 {code}：{}", output.trim()))
+    }
+}
+
+/// 读一个子键的默认值；键或值不存在返回 `None`。
+fn read_default(key: &str) -> Option<String> {
+    let (code, output) = run_reg(&["query", key, "/ve"]);
+    if code != 0 {
+        return None;
+    }
+    // 输出形如：
+    //   HKEY_CURRENT_USER\...\command
+    //       (默认)    REG_SZ    "C:\path\taskdeck.exe" --add "%1"
+    for line in output.lines() {
+        if let Some(index) = line.find("REG_SZ") {
+            let value = line[index + "REG_SZ".len()..].trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `"C:\path\taskdeck.exe" --add "%1"` → `C:\path\taskdeck.exe`。
+fn quoted_path(command: &str) -> Option<String> {
+    if let Some(start) = command.find('"') {
+        let rest = &command[start + 1..];
+        if let Some(end) = rest.find('"') {
+            return Some(rest[..end].to_string());
+        }
+        return None;
+    }
+    // 没带引号（老记录）：取第一个空格前。
+    command
+        .split_whitespace()
+        .next()
+        .map(|path| path.to_string())
+}
+
+/// 跑一次 `reg.exe`，返回 (退出码, 合并后的输出)。不弹黑框。
+fn run_reg(args: &[&str]) -> (i32, String) {
+    let mut command = Command::new("reg");
+    crate::install::no_window(&mut command);
+    let spawned = command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match spawned {
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(-1);
+            let mut text = decode(&out.stdout);
+            text.push_str(&decode(&out.stderr));
+            (code, text)
+        }
+        Err(err) => (-1, format!("无法运行 reg.exe：{err}")),
+    }
+}
+
+/// `reg.exe` 按控制台代码页输出（中文系统是 GBK），直接当 UTF-8 读会把中文路径读成乱码，
+/// 路径比较就不准了。这里按 ANSI 代码页转成 UTF-16。
+#[cfg(windows)]
+fn decode(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            text: *const u8,
+            text_len: i32,
+            out: *mut u16,
+            out_len: i32,
+        ) -> i32;
+    }
+    unsafe {
+        // CP_ACP = 0：跟随系统当前 ANSI 代码页
+        let need = MultiByteToWideChar(
+            0,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if need <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut buf = vec![0u16; need as usize];
+        let got = MultiByteToWideChar(
+            0,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            buf.as_mut_ptr(),
+            need,
+        );
+        String::from_utf16_lossy(&buf[..got.max(0) as usize])
+    }
+}
+
+#[cfg(not(windows))]
+fn decode(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_and_release_use_different_keys() {
+        let menu = current();
+        assert!(menu.key.starts_with("TaskDeck"));
+        assert!(menu.label.contains("用 TaskDeck"));
+        assert!(menu
+            .reg_path()
+            .starts_with("HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\TaskDeck"));
+        if cfg!(debug_assertions) {
+            assert_eq!(menu.key, "TaskDeck_Debug");
+        } else {
+            assert_eq!(menu.key, "TaskDeck");
+        }
+    }
+
+    #[test]
+    fn two_scopes_carry_the_right_placeholder() {
+        let scopes = current().scopes();
+        assert_eq!(scopes.len(), 2);
+        assert!(scopes[0].0.contains("\\Directory\\shell\\"));
+        assert_eq!(scopes[0].1, "%1");
+        assert!(scopes[1].0.contains("\\Directory\\Background\\shell\\"));
+        assert_eq!(scopes[1].1, "%V");
+    }
+
+    #[test]
+    fn command_line_quotes_exe_and_placeholder() {
+        assert_eq!(
+            command_line(r"C:\Program Files\TaskDeck\taskdeck.exe", "%1"),
+            r#""C:\Program Files\TaskDeck\taskdeck.exe" --add "%1""#
+        );
+    }
+
+    #[test]
+    fn stale_compares_ignoring_case() {
+        let state = State::Installed {
+            path: Some("C:\\App\\taskdeck.exe".to_string()),
+        };
+        assert!(!state.stale("c:\\app\\taskdeck.exe"));
+        assert!(state.stale("C:\\Other\\taskdeck.exe"));
+        assert!(!State::Missing.stale("whatever"));
+    }
+
+    #[test]
+    fn quoted_path_takes_the_exe() {
+        assert_eq!(
+            quoted_path(r#""C:\Program Files\x\a.exe" --add "%1""#).as_deref(),
+            Some(r"C:\Program Files\x\a.exe")
+        );
+        // 老记录没引号
+        assert_eq!(quoted_path("C:\\a\\b.exe %1").as_deref(), Some("C:\\a\\b.exe"));
+        assert_eq!(quoted_path("\"broken"), None);
+    }
+
+    /// 手动跑：`cargo test registry_roundtrip -- --ignored`。
+    /// 会真的写 HKCU 的菜单项，跑完自己删掉，机器上不留痕。
+    #[test]
+    #[ignore = "会写真实注册表，手动跑"]
+    fn registry_roundtrip() {
+        uninstall().expect("先清掉可能存在的旧项");
+        assert_eq!(status(), State::Missing);
+
+        install().expect("注册");
+        let state = status();
+        assert!(state.installed());
+        assert!(!state.stale(&exe_path()), "装好之后不该是过期状态");
+        assert!(state.stale("C:\\nowhere\\other.exe"));
+        // 文件夹空白处那一处也要写进去
+        let background = &current().scopes()[1].0;
+        assert!(read_default(&format!("{background}\\command")).is_some());
+
+        uninstall().expect("移除");
+        assert_eq!(status(), State::Missing);
+    }
+}

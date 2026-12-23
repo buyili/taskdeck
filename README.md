@@ -47,18 +47,35 @@ TaskDeck/
 │   ├── make-rust-icon.ps1 Rust 类型图标 → rust.png
 │   └── pack.ps1           构建 + 绿色 zip + setup.exe + sha256
 └── src/
-    ├── main.rs      程序入口、窗口参数与窗口图标
+    ├── main.rs      程序入口、启动参数与窗口图标
     ├── app.rs       三栏布局、状态与交互
     ├── model.rs     工程、模块、动作与命令模板
     ├── icons.rs     工程类型图标（内嵌 PNG 解码，启动时一次）
     ├── detector.rs  工程识别（特征文件 + 模块扫描 + 子目录下探 + 多候选归组）
     ├── env.rs       环境检测（wrapper / java / flutter / adb / SDK / dotnet / cargo）
     ├── runner.rs    子进程启动、输出回传、进程树中止
+    ├── shell_menu.rs 资源管理器右键菜单「用 TaskDeck 打开」的注册与移除
+    ├── instance.rs  单实例：右键菜单再开一个目录时转发给已在跑的窗口
     ├── store.rs     配置持久化
     ├── version.rs   版本号 / 构建类型 / 配置文件名（单一来源）
     ├── install.rs   安装版 / 便携版判定、配置落点、可写性探测
     └── update.rs    查 GitHub Release、下载资产、setup 安装或便携版自替换
 ```
+
+## 右键菜单
+
+两处都能加，互不影响：
+
+**左栏工程行**（界面里）：右键弹出菜单——打开目录、复制路径、修改显示名、重新识别、容器行折叠/展开，最后一项才是「移除工程」（以前是右键即删，手一滑就没了）。分组带出来的子工程不给改名和单独移除，跟着父目录走。
+
+**Windows 资源管理器**：「设置」里有「资源管理器右键菜单」一栏，点「安装到右键菜单」后：
+
+- 右键任意文件夹 → 「用 TaskDeck 打开」
+- 右键文件夹里的空白处 → 「用 TaskDeck 打开」，加的是当前目录
+
+菜单项写在 `HKCU\Software\Classes\Directory\shell\<key>` 与 `…\Directory\Background\shell\<key>`，不需要管理员权限；Debug 构建用 `TaskDeck_Debug`、正式版用 `TaskDeck`，两份能共存。EXE 挪了位置时设置页会标「建议更新」，点「更新菜单项」即可；卸载安装包时会顺手删掉正式版那一项。
+
+点菜单后如果 TaskDeck 已经开着，新进程把目录通过 `127.0.0.1:6767/6768`（Debug / Release 各一个）交给已开的窗口就退出，主窗口把目录加进列表、选中并把窗口拉到前台；目录已在列表里就只选中，不会加出第二份。
 
 ## 版本与构建类型
 
@@ -158,8 +175,8 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 ```powershell
 # 1. 先改 Cargo.toml 的 version，提交推送
 # 2. 打 tag 推上去，CI 自动构建并发布
-git tag v0.3.13
-git push origin v0.3.13
+git tag v0.3.14
+git push origin v0.3.14
 ```
 
 - tag 必须和 `Cargo.toml` 的版本一致，不一致时 workflow 会在第一步就失败，避免发出「版本号对不上」的包。
@@ -170,6 +187,8 @@ git push origin v0.3.13
 ## 已实现
 
 - 工程管理：添加、移除、刷新识别、搜索过滤
+- 右键菜单：左栏工程行右键出菜单（打开目录 / 复制路径 / 修改显示名 / 重新识别 / 折叠展开 / 移除），Windows 资源管理器里可注册「用 TaskDeck 打开」（安装、更新、移除都在「设置」里，写 HKCU，不用管理员）
+- 单实例：从资源管理器右键菜单点目录时，若已有窗口在跑就把路径交给它、自己退出，主窗口加进列表并拉到前台（Debug / Release 各占一个端口，两份能同时开）
 - 目录选择器：添加工程时点「浏览…」弹出的是自绘选择器（不再调 Windows 的「浏览文件夹」系统对话框）。顶部是搜索框——空着列当前目录的子目录；有词就在「当前目录 + 常用工作区」里递归按目录名找（最多 3 层、一次最多扫 800 个目录、收 200 条，跳过 `node_modules`/`target`/`build`/`dist`/`bin`/`obj`/`.git` 这些明显不是工程本体的目录），搜索词里带 `\` 时（如 `flutter\adb`）才连整条路径一起比，避免搜 `repo` 把 `D:\MyRepository` 底下几百个目录全捞出来；回车且只有一个结果时直接进入。下一行是「常用工作区」胶囊（最近选用过的目录在前、现有工程父目录在后，去重后最多 6 个，「固定当前」把当前目录钉到最前，右键胶囊移除），再往下面是可点的面包屑（第一段「此电脑」可直接点回盘符列表）、目录列表（单击选中、双击进入）与「选择此目录」。盘符根上再点「上一级」会退到「此电脑」，列出所有有卷的盘符（C:\、D:\…），所以 C 盘、U 盘里的目录一样能选；盘符根这一层不隐藏 `Windows`、`ProgramData`，只藏 `$Recycle.Bin`、`System Volume Information` 这类系统目录，而递归搜索时会把 `node_modules`/`target`/`build`/`dist`/`bin`/`obj`/`.git` 这些整棵跳过。选完回填路径、显示名留空时取目录名，并把该目录记进 `recent_dirs`
 - 类型图标：左栏每个工程名前面是类型图标，不再占位显示「Android」「C#」文字——Android 用绿色机器人头、Flutter 用蓝色双斜杠、C# 用紫色 `C#`、Rust 用砖橙色齿轮包 `R`、未识别目录用灰色问号；图标是 64×64 PNG（`assets/icons/`），`include_bytes!` 内嵌进 exe、启动时解码一次，详情区标题同样带图标并保留类型文字
 - 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），再是 C#/.NET（目录里有 `.csproj`，没有就退回 `.sln`），最后 Rust（目录里有 `Cargo.toml`），其余标记未知。Rust 排最后是为了让同时带 `.csproj` 的混合仓库（C# 壳 + Rust 原生库）仍按 C# 处理，老条目的按钮组不变。Rust 还会解析可执行目标：`[[bin]]`、`src/bin/*.rs`、`src/bin/<名字>/main.rs`、默认的 `src/main.rs`（名字取 `[package] name`）——只有一个就用它，多个取名字排序第一个并在详情区说明，一个都没有（纯库、虚拟工作区）时不出「运行」按钮。根目录特征文件不全时会**下探一层子目录**：像 `NotifyBridge\AndroidApp`、`NotifyBridge\WindowsReceiver` 这种「一个仓库里并排放 Android 与 C# 工程」的布局，直接把子目录当作构建根。子目录里**恰好一个**可识别工程时，父目录就是这个子工程的代理（图标与按钮组按子工程算，地址栏显示真实构建根）；**多个**时父目录不再强行挑一个，而是变成分组（见下条）
