@@ -63,9 +63,20 @@ pub struct Project {
     pub entry: Option<String>,
     /// 识别说明：失败原因或多模块提示。
     pub note: String,
+    /// 父工程 id：由容器带出的子工程指向父；顶层为 `None`。
+    pub parent: Option<String>,
+    /// 由容器自动带出、不写进配置的项：删父即消失，不能单独移除。
+    pub implicit: bool,
+    /// 目录本身不是工程、工程全在子目录里（多候选）：这里是子工程数量，
+    /// 界面把它显示成可折叠的分组行，没有按钮组、没有状态点。0 表示这行本身就是工程。
+    pub child_count: usize,
 }
 
 impl Project {
+    /// 这行只是个分组（工程都在子目录里），没有可执行的按钮。
+    pub fn is_container(&self) -> bool {
+        self.child_count > 0
+    }
     /// 构建根与添加路径不一致时，返回子目录名（用于界面提示）。
     pub fn nested_hint(&self) -> Option<String> {
         if self.build_root == self.path {
@@ -428,6 +439,9 @@ mod tests {
             module: None,
             entry: entry.map(|value| value.to_string()),
             note: String::new(),
+            parent: None,
+            implicit: false,
+            child_count: 0,
         }
     }
 

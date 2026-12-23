@@ -20,7 +20,7 @@ TaskDeck/
 │   ├── icon-source.png    图标源图（透明底，1536×1536）
 │   ├── icon.png           512×512，窗口图标
 │   ├── app.ico            16/24/32/48/64/128/256，exe 与安装包图标
-│   └── icons/             工程类型图标 64×64：android / flutter / dotnet / unknown
+│   └── icons/             工程类型图标 64×64：android / flutter / dotnet / unknown / folder
 ├── docs/
 │   ├── spec.md            功能规格说明书
 │   ├── ui-wireframe.md    界面线框图
@@ -35,7 +35,7 @@ TaskDeck/
     ├── app.rs       三栏布局、状态与交互
     ├── model.rs     工程、模块、动作与命令模板
     ├── icons.rs     工程类型图标（内嵌 PNG 解码，启动时一次）
-    ├── detector.rs  工程识别（特征文件 + 模块扫描 + 子目录下探）
+    ├── detector.rs  工程识别（特征文件 + 模块扫描 + 子目录下探 + 多候选归组）
     ├── env.rs       环境检测（wrapper / java / flutter / adb / SDK）
     ├── runner.rs    子进程启动、输出回传、进程树中止
     ├── store.rs     配置持久化
@@ -139,7 +139,9 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 
 - 工程管理：添加（文件夹选择器）、移除、刷新识别、搜索过滤
 - 类型图标：左栏每个工程名前面是类型图标，不再占位显示「Android」「C#」文字——Android 用绿色机器人头、Flutter 用蓝色双斜杠、C# 用紫色 `C#`、未识别目录用灰色问号；图标是 64×64 PNG（`assets/icons/`），`include_bytes!` 内嵌进 exe、启动时解码一次，详情区标题同样带图标并保留类型文字
-- 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），再是 C#/.NET（目录里有 `.csproj`，没有就退回 `.sln`），其余标记未知。根目录特征文件不全时会**下探一层子目录**：像 `NotifyBridge\AndroidApp`、`NotifyBridge\WindowsReceiver` 这种「一个仓库里并排放 Android 与 C# 工程」的布局，直接把子目录当作构建根；子目录里有多个可识别工程时按移动端优先挑一个（同档多个才提示用户单独添加），并列出其它子工程供单独添加
+- 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），再是 C#/.NET（目录里有 `.csproj`，没有就退回 `.sln`），其余标记未知。根目录特征文件不全时会**下探一层子目录**：像 `NotifyBridge\AndroidApp`、`NotifyBridge\WindowsReceiver` 这种「一个仓库里并排放 Android 与 C# 工程」的布局，直接把子目录当作构建根。子目录里**恰好一个**可识别工程时，父目录就是这个子工程的代理（图标与按钮组按子工程算，地址栏显示真实构建根）；**多个**时父目录不再强行挑一个，而是变成分组（见下条）
+- 树形结构：仓库根目录自身不是工程、子目录里又摆着多个候选工程时，父目录显示成可折叠的**分组行**——琥珀色文件夹图标、「N 个工程」、右侧展开箭头，不显示状态点（它不是工程，没有环境可检测）。点击分组行=折叠/展开（同时选中，详情区列出子工程入口）；子工程缩进挂在下面，各自是一行完整工程，可单独选中执行。分组行本身不写进配置，每次启动按目录重算；搜索命中子工程时保留父行并自动展开
+- 分组固定（`pin_root`）：按目录重算意味着识别规则一改，老条目就可能从「代理某个子工程」掉成「分组」，按钮组随之消失。所以添加/刷新时若判定为代理，会把这个子工程记进配置的 `pin_root`；之后即使规则变化或目录里多出别的工程，仍沿用它当构建根。`pin_root` 指向的子目录被删掉时自动作废、退回按目录重算
 - 多模块 Android：解析 settings.gradle 的 include，按 `com.android.application` 标记可安装模块，界面可切换目标模块
 - 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行 / 编译 APK / 编译 AAB）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release），Library 模块自动隐藏安装类按钮
 - 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB、.NET SDK，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫。.NET 只看 `dotnet` 同根目录下有没有 `sdk\<版本>`，只有运行时（`shared\`）时按钮置灰并说明

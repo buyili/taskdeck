@@ -1,6 +1,6 @@
 //! 主界面：三栏布局、工程状态与任务控制。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Receiver;
@@ -96,6 +96,18 @@ pub struct TaskDeck {
     dotnet_candidates: Vec<env::DotnetCandidate>,
     /// 工程类型图标，只在启动时解码一次。
     icons: KindIcons,
+    /// 左栏里折叠起来的目录 id（容器行）。
+    collapsed: HashSet<String>,
+}
+
+/// 左栏树展开后的一行。
+#[derive(Clone, Copy)]
+struct TreeRow {
+    index: usize,
+    /// 0 顶层，1 子工程。
+    depth: u8,
+    /// 有子项时：`Some(是否已折叠)`；普通工程行为 `None`。
+    toggle: Option<bool>,
 }
 
 impl TaskDeck {
@@ -126,32 +138,116 @@ impl TaskDeck {
             settings_open: false,
             dotnet_candidates: Vec::new(),
             icons: KindIcons::load(),
+            collapsed: HashSet::new(),
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
-            let project = build_project(path, record.name, record.module);
-            if project.kind.is_known() {
-                let report = EnvReport::check(&project, app.dotnet_path.as_deref());
-                app.env.insert(project.id.clone(), report);
-            }
-            if saved.selected.as_deref() == Some(project.id.as_str()) {
-                app.selected = Some(app.projects.len());
-            }
-            app.projects.push(project);
+            let pin = record.pin_root.as_deref().map(PathBuf::from);
+            let built = build_tree(path, record.name, record.module, pin);
+            app.insert_built(built);
         }
+        app.selected = saved
+            .selected
+            .as_deref()
+            .and_then(|id| app.projects.iter().position(|p| p.id == id));
         app
     }
 
     // ---------- 数据操作 ----------
 
     fn refresh(&mut self, index: usize) {
-        let Some(old) = self.projects.get(index) else {
+        let Some(project) = self.projects.get(index).cloned() else {
             return;
         };
-        let project = build_project(old.path.clone(), old.display_name.clone(), old.module.clone());
-        let report = EnvReport::check(&project, self.dotnet_path.as_deref());
-        self.env.insert(project.id.clone(), report);
-        self.projects[index] = project;
+        // 子工程由父目录带出来，刷新父就行；锚点统一挪到顶层行。
+        let anchor = match &project.parent {
+            Some(parent) => self
+                .projects
+                .iter()
+                .position(|p| &p.id == parent)
+                .unwrap_or(index),
+            None => index,
+        };
+        let Some(top) = self.projects.get(anchor).cloned() else {
+            return;
+        };
+        // 之前已经定了构建根就沿用它，别因为候选变多被改判成容器。
+        let pin = if top.build_root != top.path && top.kind.is_known() {
+            Some(top.build_root.clone())
+        } else {
+            None
+        };
+        let built = build_tree(
+            top.path.clone(),
+            top.display_name.clone(),
+            top.module.clone(),
+            pin,
+        );
+        self.replace_tree(anchor, built);
+    }
+
+    /// 把一棵（父 + 子）接在列表末尾；返回父所在的下标。
+    fn insert_built(&mut self, built: Built) -> usize {
+        let at = self.projects.len();
+        self.insert_built_at(at, built)
+    }
+
+    fn insert_built_at(&mut self, at: usize, built: Built) -> usize {
+        let Built { parent, children } = built;
+        if let Some(found) = self.projects.iter().position(|p| p.path == parent.path) {
+            return found;
+        }
+        let parent_at = at.min(self.projects.len());
+        let parent_id = parent.id.clone();
+        if parent.kind.is_known() {
+            let report = EnvReport::check(&parent, self.dotnet_path.as_deref());
+            self.env.insert(parent.id.clone(), report);
+        }
+        self.projects.insert(parent_at, parent);
+        let mut cursor = parent_at + 1;
+        for mut child in children {
+            // 已经单独添加过的子工程不重复摆进来
+            if self.projects.iter().any(|p| p.path == child.path) {
+                continue;
+            }
+            child.parent = Some(parent_id.clone());
+            child.implicit = true;
+            let report = EnvReport::check(&child, self.dotnet_path.as_deref());
+            self.env.insert(child.id.clone(), report);
+            self.projects.insert(cursor, child);
+            cursor += 1;
+        }
+        parent_at
+    }
+
+    /// 用新识别结果替换 `anchor` 这棵子树，其余顺序不动。
+    fn replace_tree(&mut self, anchor: usize, built: Built) {
+        let Some(old) = self.projects.get(anchor).cloned() else {
+            return;
+        };
+        let mut drop: Vec<usize> = vec![anchor];
+        for (i, p) in self.projects.iter().enumerate() {
+            if p.parent.as_deref() == Some(old.id.as_str()) && p.implicit {
+                drop.push(i);
+            }
+        }
+        drop.sort_unstable();
+        for i in drop.into_iter().rev() {
+            let removed = self.projects.remove(i);
+            self.env.remove(&removed.id);
+            self.outcome.remove(&removed.id);
+            if self
+                .running
+                .as_ref()
+                .map(|r| r.project == removed.id)
+                .unwrap_or(false)
+            {
+                self.stop_running();
+            }
+        }
+        let kept = old.id.clone();
+        self.insert_built_at(anchor, built);
+        self.selected = self.projects.iter().position(|p| p.id == kept).or(Some(anchor));
     }
 
     fn add_project(&mut self, path: PathBuf, name: String) {
@@ -159,19 +255,19 @@ impl TaskDeck {
             self.status_line = format!("目录不存在：{}", path.display());
             return;
         }
-        if self.projects.iter().any(|p| p.path == path) {
+        if self.projects.iter().any(|p| p.path == path && !p.implicit) {
             self.status_line = "该工程已在列表中".to_string();
             return;
         }
-        let project = build_project(path, name, None);
-        let known = project.kind.is_known();
-        let label = project.display_name.clone();
-        let kind = project.kind;
-        let report = EnvReport::check(&project, self.dotnet_path.as_deref());
-        self.env.insert(project.id.clone(), report);
-        self.projects.push(project);
-        self.selected = Some(self.projects.len() - 1);
-        self.status_line = if known {
+        let built = build_tree(path, name, None, None);
+        let label = built.parent.display_name.clone();
+        let kind = built.parent.kind;
+        let children = built.parent.child_count;
+        let index = self.insert_built(built);
+        self.selected = Some(index);
+        self.status_line = if children > 0 {
+            format!("已添加 {label}：目录本身不是工程，下面有 {children} 个工程")
+        } else if kind.is_known() {
             format!("已添加 {label}（{}）", kind.label())
         } else {
             format!("已添加 {label}，但未识别出工程类型")
@@ -180,15 +276,50 @@ impl TaskDeck {
     }
 
     fn remove_project(&mut self, index: usize) {
-        if index >= self.projects.len() {
+        let Some(project) = self.projects.get(index).cloned() else {
+            return;
+        };
+        if project.implicit {
+            let parent = project
+                .parent
+                .as_deref()
+                .and_then(|id| self.projects.iter().find(|p| p.id == id))
+                .map(|p| p.display_name.clone())
+                .unwrap_or_else(|| "父目录".to_string());
+            self.status_line = format!(
+                "{} 是 {parent} 带出来的子工程，右键删 {parent} 即可",
+                project.display_name
+            );
             return;
         }
-        let project = self.projects.remove(index);
-        self.env.remove(&project.id);
-        self.outcome.remove(&project.id);
-        if self.running.as_ref().map(|r| r.project == project.id).unwrap_or(false) {
-            self.stop_running();
+        let mut drop: Vec<usize> = vec![index];
+        for (i, p) in self.projects.iter().enumerate() {
+            if p.parent.as_deref() == Some(project.id.as_str()) && p.implicit {
+                drop.push(i);
+            }
         }
+        drop.sort_unstable();
+        for i in drop.into_iter().rev() {
+            let removed = self.projects.remove(i);
+            self.env.remove(&removed.id);
+            self.outcome.remove(&removed.id);
+            if self
+                .running
+                .as_ref()
+                .map(|r| r.project == removed.id)
+                .unwrap_or(false)
+            {
+                self.stop_running();
+            }
+        }
+        // 显式添加过的子项提升为顶层，不跟着父一起消失
+        for p in self.projects.iter_mut() {
+            if p.parent.as_deref() == Some(project.id.as_str()) {
+                p.parent = None;
+                p.implicit = false;
+            }
+        }
+        self.collapsed.remove(&project.id);
         self.selected = if self.projects.is_empty() {
             None
         } else {
@@ -203,10 +334,16 @@ impl TaskDeck {
             projects: self
                 .projects
                 .iter()
+                .filter(|p| !p.implicit)
                 .map(|p| SavedProject {
                     path: p.path.display().to_string(),
                     name: p.display_name.clone(),
                     module: p.module.clone(),
+                    pin_root: if p.build_root != p.path && p.kind.is_known() {
+                        Some(p.build_root.display().to_string())
+                    } else {
+                        None
+                    },
                 })
                 .collect(),
             left_width: self.left_width,
@@ -222,6 +359,21 @@ impl TaskDeck {
                 .map(|path| path.display().to_string()),
         };
         store::save(&saved);
+    }
+
+    /// 顶栏「刷新」：把每个顶层目录重新识别一遍。
+    fn refresh_all(&mut self) {
+        let mut index = 0;
+        while index < self.projects.len() {
+            if self.projects[index].implicit {
+                index += 1;
+                continue;
+            }
+            let before = self.projects.len();
+            self.refresh(index);
+            let after = self.projects.len();
+            index += after.saturating_sub(before).max(1);
+        }
     }
 
     /// 换了 dotnet 之后，把所有已知工程的环境重新检测一遍。
@@ -558,26 +710,13 @@ impl TaskDeck {
                     ui.text("工程").text_sm().text_color(theme.muted_foreground);
                     ui.spacer();
                     if ui.button("刷新").small().clicked() {
-                        for index in 0..self.projects.len() {
-                            self.refresh(index);
-                        }
+                        self.refresh_all();
                         self.status_line = "已重新识别全部工程".to_string();
                     }
                 });
                 ui.text_input(&mut self.search).placeholder("过滤名称或路径");
 
-                let keyword = self.search.to_lowercase();
-                let rows: Vec<usize> = self
-                    .projects
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
-                        keyword.is_empty()
-                            || p.display_name.to_lowercase().contains(&keyword)
-                            || p.path.display().to_string().to_lowercase().contains(&keyword)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
+                let rows = self.tree_rows();
 
                 if rows.is_empty() {
                     ui.empty("还没有工程").description("点右上角“添加工程”选择目录");
@@ -588,13 +727,75 @@ impl TaskDeck {
                     .row_height(58.0)
                     .fill()
                     .show(|ui, row| {
-                        let index = rows[row];
-                        self.project_row(ui, index);
+                        let row = rows[row];
+                        self.project_row(ui, row);
                     });
             });
     }
 
-    fn project_row(&mut self, ui: &mut Ui<'_>, index: usize) {
+    /// 左栏的树：顶层目录在前，容器展开时紧跟它的子工程。
+    fn tree_rows(&self) -> Vec<TreeRow> {
+        let keyword = self.search.trim().to_lowercase();
+        let n = self.projects.len();
+        let hit: Vec<bool> = (0..n)
+            .map(|i| {
+                let p = &self.projects[i];
+                keyword.is_empty()
+                    || p.display_name.to_lowercase().contains(&keyword)
+                    || p.path.display().to_string().to_lowercase().contains(&keyword)
+            })
+            .collect();
+
+        let mut rows = Vec::new();
+        for i in 0..n {
+            if self.projects[i].parent.is_some() {
+                continue;
+            }
+            let project = &self.projects[i];
+            let kids: Vec<usize> = (0..n)
+                .filter(|&j| {
+                    self.projects[j].parent.as_deref() == Some(project.id.as_str()) && hit[j]
+                })
+                .collect();
+            // 搜到子工程时，父行作为上下文一起留下
+            if !keyword.is_empty() && !hit[i] && kids.is_empty() {
+                continue;
+            }
+            let collapsed = self.collapsed.contains(&project.id);
+            rows.push(TreeRow {
+                index: i,
+                depth: 0,
+                toggle: if project.child_count > 0 {
+                    Some(collapsed)
+                } else {
+                    None
+                },
+            });
+            if project.child_count == 0 {
+                continue;
+            }
+            // 搜索时强制展开，否则命中的子项躲在折叠里看不见
+            if !keyword.is_empty() || !collapsed {
+                for kid in kids {
+                    rows.push(TreeRow {
+                        index: kid,
+                        depth: 1,
+                        toggle: None,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    fn toggle_collapsed(&mut self, id: &str) {
+        if !self.collapsed.remove(id) {
+            self.collapsed.insert(id.to_string());
+        }
+    }
+
+    fn project_row(&mut self, ui: &mut Ui<'_>, row: TreeRow) {
+        let index = row.index;
         let theme = ui.theme();
         let selected = self.selected == Some(index);
         let Some(project) = self.projects.get(index) else {
@@ -603,13 +804,21 @@ impl TaskDeck {
         let name = project.display_name.clone();
         let path = project.path.display().to_string();
         let kind_label = project.kind.label();
-        let kind_icon = self.icons.get(project.kind).cloned();
+        let id = project.id.clone();
+        let container = project.is_container();
+        let child_count = project.child_count;
+        let icon = if container {
+            self.icons.folder().cloned()
+        } else {
+            self.icons.get(project.kind).cloned()
+        };
         let dot = self.dot_color(index, theme);
         let background = if selected {
             theme.background.mix(theme.accent, 0.16)
         } else {
             theme.background
         };
+        let indent = if row.depth == 0 { 8.0 } else { 26.0 };
 
         let (_, response) = ui
             .container(
@@ -617,6 +826,7 @@ impl TaskDeck {
                     .w_fill()
                     .h(56.0)
                     .p(8)
+                    .pl(indent)
                     .gap(4)
                     .rounded(6)
                     .bg(background),
@@ -624,7 +834,20 @@ impl TaskDeck {
             .hover(|style| style.bg(theme.muted))
             .children_with_response(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    match &kind_icon {
+                    // 箭头只作指示：行内再嵌一个可点区域会被整行响应吃掉，
+                    // 折叠改成「点容器行本身」来切换。
+                    match row.toggle {
+                        Some(collapsed) => {
+                            ui.text(if collapsed { "▸" } else { "▾" })
+                                .text_sm()
+                                .text_color(theme.muted_foreground);
+                        }
+                        None => {
+                            ui.container(Style::row().w(12.0).h(16.0))
+                                .children(|_| {});
+                        }
+                    }
+                    match &icon {
                         Some(bitmap) => {
                             ui.image(bitmap).size(18.0, 18.0).alt(kind_label);
                         }
@@ -633,15 +856,26 @@ impl TaskDeck {
                         }
                     }
                     ui.text(name.clone()).text_color(theme.foreground);
+                    if container {
+                        ui.text(format!("{child_count} 个工程"))
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
                     ui.spacer();
-                    ui.text("●").text_color(dot);
+                    // 容器行没有环境可测，状态点留空，免得看着像环境缺失
+                    if !container {
+                        ui.text("●").text_color(dot);
+                    }
                 });
                 ui.text(path.clone()).text_sm().text_color(theme.muted_foreground);
             });
 
         if response.clicked() {
             self.selected = Some(index);
-            if self.env.get(&self.projects[index].id).is_none() {
+            if container {
+                self.toggle_collapsed(&id);
+            }
+            if !container && self.env.get(&self.projects[index].id).is_none() {
                 let report =
                     EnvReport::check(&self.projects[index], self.dotnet_path.as_deref());
                 let id = self.projects[index].id.clone();
@@ -682,8 +916,24 @@ impl TaskDeck {
         let Some(project) = self.projects.get(index).cloned() else {
             return;
         };
-        let kind_icon = self.icons.get(project.kind).cloned();
-        let kind_label = project.kind.label();
+        let container = project.is_container();
+        let kind_icon = if container {
+            self.icons.folder().cloned()
+        } else {
+            self.icons.get(project.kind).cloned()
+        };
+        let kind_label = if container {
+            "分组"
+        } else {
+            project.kind.label()
+        };
+        let kids: Vec<(usize, String, ProjectKind)> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.parent.as_deref() == Some(project.id.as_str()))
+            .map(|(i, p)| (i, p.display_name.clone(), p.kind))
+            .collect();
 
         ui.column()
             .w_fill()
@@ -702,6 +952,24 @@ impl TaskDeck {
                 ui.text(project.path.display().to_string())
                     .text_sm()
                     .text_color(theme.muted_foreground);
+
+                if container {
+                    ui.text(format!(
+                        "这个目录本身不是工程，里面并排放着 {} 个可构建的工程：",
+                        project.child_count
+                    ))
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        for (kid_index, kid_name, kid_kind) in &kids {
+                            let label = format!("{}（{}）", kid_name, kid_kind.label());
+                            if ui.button(label).small().clicked() {
+                                self.selected = Some(*kid_index);
+                            }
+                        }
+                    });
+                    return;
+                }
 
                 if let Some(nested) = project.nested_hint() {
                     ui.text(format!("构建根 {}", nested))
@@ -1421,8 +1689,14 @@ fn reveal_dir(path: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn build_project(path: PathBuf, name: String, module: Option<String>) -> Project {
-    let detect = detector::detect(&path);
+/// 一次识别出来的整棵树：父行 + 容器带出的子工程。
+struct Built {
+    parent: Project,
+    children: Vec<Project>,
+}
+
+fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<PathBuf>) -> Built {
+    let detect = detector::detect_pinned(&path, pin.as_deref());
     let display_name = if name.trim().is_empty() {
         path.file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -1434,8 +1708,10 @@ fn build_project(path: PathBuf, name: String, module: Option<String>) -> Project
         Some(module) if detect.modules.iter().any(|m| m.name == module) => Some(module),
         _ => detect.modules.first().map(|m| m.name.clone()),
     };
-    Project {
-        id: path.display().to_string().to_lowercase(),
+    let parent_id = path.display().to_string().to_lowercase();
+    let child_count = detect.children.len();
+    let parent = Project {
+        id: parent_id.clone(),
         path,
         build_root: detect.root,
         display_name,
@@ -1444,7 +1720,35 @@ fn build_project(path: PathBuf, name: String, module: Option<String>) -> Project
         module,
         entry: detect.entry,
         note: detect.note,
-    }
+        parent: None,
+        implicit: false,
+        child_count,
+    };
+    let children = detect
+        .children
+        .into_iter()
+        .map(|child| Project {
+            id: child.root.display().to_string().to_lowercase(),
+            path: child.root.clone(),
+            build_root: child.root.clone(),
+            display_name: name_of_path(&child.root),
+            kind: child.kind,
+            module: child.modules.first().map(|m| m.name.clone()),
+            modules: child.modules,
+            entry: child.entry,
+            note: child.note,
+            parent: Some(parent_id.clone()),
+            implicit: true,
+            child_count: 0,
+        })
+        .collect();
+    Built { parent, children }
+}
+
+fn name_of_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn classify(line: &str) -> Tone {
@@ -1485,5 +1789,107 @@ mod tests {
         assert_eq!(nearest_existing_dir(&deep), Some(base.clone()));
         assert_eq!(nearest_existing_dir(&base), Some(base.clone()));
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn demo_project(
+        id: &str,
+        kind: ProjectKind,
+        parent: Option<&str>,
+        child_count: usize,
+    ) -> Project {
+        Project {
+            id: id.to_string(),
+            path: PathBuf::from(id),
+            build_root: PathBuf::from(id),
+            display_name: id.rsplit('\\').next().unwrap_or(id).to_string(),
+            kind,
+            modules: Vec::new(),
+            module: None,
+            entry: None,
+            note: String::new(),
+            parent: parent.map(|p| p.to_string()),
+            implicit: parent.is_some(),
+            child_count,
+        }
+    }
+
+    /// 一个容器（两个子工程）+ 一个普通工程，按插入顺序摆好。
+    fn demo_deck() -> TaskDeck {
+        let mut deck = TaskDeck::new(Saved::default());
+        deck.projects.push(demo_project(
+            "d:\\repo\\bridge",
+            ProjectKind::Unknown,
+            None,
+            2,
+        ));
+        deck.projects.push(demo_project(
+            "d:\\repo\\bridge\\androidapp",
+            ProjectKind::Android,
+            Some("d:\\repo\\bridge"),
+            0,
+        ));
+        deck.projects.push(demo_project(
+            "d:\\repo\\bridge\\windowsreceiver",
+            ProjectKind::DotNet,
+            Some("d:\\repo\\bridge"),
+            0,
+        ));
+        deck.projects.push(demo_project(
+            "d:\\repo\\easyhome",
+            ProjectKind::Android,
+            None,
+            0,
+        ));
+        deck
+    }
+
+    fn row_indices(rows: &[TreeRow]) -> Vec<usize> {
+        rows.iter().map(|row| row.index).collect()
+    }
+
+    #[test]
+    fn children_hang_under_the_container_row() {
+        let deck = demo_deck();
+        let rows = deck.tree_rows();
+        assert_eq!(row_indices(&rows), vec![0, 1, 2, 3]);
+        assert_eq!(rows[0].depth, 0);
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[1].toggle, None, "子行没有折叠箭头");
+        assert_eq!(rows[0].toggle, Some(false), "默认展开");
+    }
+
+    #[test]
+    fn collapsing_hides_only_the_children() {
+        let mut deck = demo_deck();
+        deck.toggle_collapsed("d:\\repo\\bridge");
+        assert_eq!(row_indices(&deck.tree_rows()), vec![0, 3]);
+        deck.toggle_collapsed("d:\\repo\\bridge");
+        assert_eq!(row_indices(&deck.tree_rows()), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn searching_a_child_keeps_the_parent_and_expands_it() {
+        let mut deck = demo_deck();
+        deck.toggle_collapsed("d:\\repo\\bridge");
+        deck.search = "windows".to_string();
+        let rows = deck.tree_rows();
+        // 父行作为上下文留下，命中的子项强制展开
+        assert_eq!(row_indices(&rows), vec![0, 2]);
+        assert_eq!(rows[1].depth, 1);
+    }
+
+    #[test]
+    fn searching_nothing_matches_returns_no_rows() {
+        let mut deck = demo_deck();
+        deck.search = "nothing-here".to_string();
+        assert!(deck.tree_rows().is_empty());
+    }
+
+    #[test]
+    fn container_row_has_no_dot_and_no_env() {
+        let deck = demo_deck();
+        let container = &deck.projects[0];
+        assert!(container.is_container());
+        assert!(!deck.env.contains_key(&container.id), "容器不该有环境检测结果");
     }
 }

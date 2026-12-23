@@ -17,6 +17,10 @@ pub struct SavedProject {
     pub name: String,
     #[serde(default)]
     pub module: Option<String>,
+    /// 固定下来的构建根（绝对路径）。目录自己不像工程、识别时下探到了某个子目录，
+    /// 就把那个子目录记下来：以后候选变多也不会被改判成容器，按钮不会凭空消失。
+    #[serde(default)]
+    pub pin_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

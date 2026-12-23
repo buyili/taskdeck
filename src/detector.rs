@@ -18,6 +18,7 @@ const SKIP_DIRS: [&str; 9] = [
     "bin",
 ];
 
+#[derive(Clone)]
 pub struct Detect {
     pub kind: ProjectKind,
     /// 真正命中的目录。仓库根下没有特征、由子目录提供时，这里会是子目录。
@@ -26,80 +27,91 @@ pub struct Detect {
     /// C#/.NET 工程的构建入口（`.csproj` 或 `.sln` 文件名）。
     pub entry: Option<String>,
     pub note: String,
+    /// 子目录里有多个候选时的全部候选（已按类型档位、名字排好）。
+    /// 非空即表示这是个「容器」：父目录只是个壳，工程都在下面，
+    /// `kind` 为 `Unknown`，界面把它显示成可折叠的分组行。
+    pub children: Vec<Detect>,
 }
 
 pub fn detect(root: &Path) -> Detect {
+    detect_pinned(root, None)
+}
+
+/// `pin` 是配置里记住的构建根：之前已经按某个子目录当过代理，就沿用它，
+/// 不再跟着候选数量重新判，升级后老条目的按钮不会突然消失。
+pub fn detect_pinned(root: &Path, pin: Option<&Path>) -> Detect {
     if let Some(hit) = probe(root) {
         return hit;
     }
 
     // 下探一层。像 NotifyBridge 这种「AndroidApp / WindowsReceiver 并排」的仓库，
     // 特征文件都在子目录里，根目录自己什么都不像。
+    let hits: Vec<Detect> = scan(root);
+    if hits.is_empty() {
+        return unknown(root);
+    }
+
+    if let Some(target) = pin {
+        if let Some(hit) = hits.iter().find(|hit| same_path(&hit.root, target)) {
+            let mut hit = hit.clone();
+            hit.note = proxy_note(&hit.root, &hit.note);
+            return hit;
+        }
+    }
+
+    if hits.len() == 1 {
+        let mut hit = hits.into_iter().next().expect("len == 1");
+        hit.note = proxy_note(&hit.root, &hit.note);
+        return hit;
+    }
+
+    // 多个候选：不替用户挑，整个目录当容器，子工程全列出来自己点。
+    let mut children = hits;
+    children.sort_by(|a, b| {
+        a.kind
+            .rank()
+            .cmp(&b.kind.rank())
+            .then_with(|| name_of(&a.root).cmp(&name_of(&b.root)))
+    });
+    Detect {
+        kind: ProjectKind::Unknown,
+        root: root.to_path_buf(),
+        modules: Vec::new(),
+        entry: None,
+        note: String::new(),
+        children,
+    }
+}
+
+/// 下探一层子目录，收集所有能识别出的工程。
+fn scan(root: &Path) -> Vec<Detect> {
     let mut hits: Vec<Detect> = Vec::new();
     for child in subdirs(root) {
         if let Some(hit) = probe(&child) {
             hits.push(hit);
         }
     }
-    if hits.is_empty() {
-        return unknown(root);
-    }
+    hits
+}
 
-    // 多候选时按 rank 挑一档：移动端工程优先，同档里出现多个才让用户自己选。
-    let best_rank = hits.iter().map(|hit| hit.kind.rank()).min().unwrap_or(0);
-    let mut best: Vec<Detect> = hits
-        .into_iter()
-        .filter(|hit| hit.kind.rank() == best_rank)
-        .collect();
-    if best.len() > 1 {
-        let names: Vec<String> = best
-            .iter()
-            .filter_map(|hit| hit.root.file_name())
-            .map(|name| name.to_string_lossy().to_string())
-            .collect();
-        return Detect {
-            kind: ProjectKind::Unknown,
-            root: root.to_path_buf(),
-            modules: Vec::new(),
-            entry: None,
-            note: format!(
-                "子目录里有多个可识别工程（{}），请直接添加其中一个",
-                names.join(" / ")
-            ),
-        };
-    }
-
-    let mut hit = best.pop().expect("len == 1");
-    let child = hit
-        .root
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    // 被 rank 挤掉的其它子工程，列出来让用户知道可以单独添加。
-    let others: Vec<String> = subdirs(root)
-        .into_iter()
-        .filter(|dir| dir != &hit.root)
-        .filter_map(|dir| probe(&dir).map(|other| (dir, other.kind)))
-        .map(|(dir, kind)| {
-            format!(
-                "{}（{}）",
-                dir.file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                kind.label()
-            )
-        })
-        .collect();
-    let mut note = if hit.note.is_empty() {
+/// 代理行的说明：告诉用户真正构建的是哪个子目录。
+fn proxy_note(hit_root: &Path, inherited: &str) -> String {
+    let child = name_of(hit_root);
+    if inherited.is_empty() {
         format!("特征文件在子目录 {child} 里，已按它识别")
     } else {
-        format!("特征文件在子目录 {child} 里，已按它识别；{}", hit.note)
-    };
-    if !others.is_empty() {
-        note.push_str(&format!("；另有 {} 可单独添加", others.join("、")));
+        format!("特征文件在子目录 {child} 里，已按它识别；{inherited}")
     }
-    hit.note = note;
-    hit
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 /// 只判一个目录，不下探。命中返回 `kind != Unknown` 的结果。
@@ -121,6 +133,7 @@ fn probe(root: &Path) -> Option<Detect> {
                 modules: Vec::new(),
                 entry: None,
                 note: String::new(),
+                children: Vec::new(),
             });
         }
     }
@@ -139,6 +152,7 @@ fn probe(root: &Path) -> Option<Detect> {
             modules,
             entry: None,
             note,
+            children: Vec::new(),
         });
     }
 
@@ -150,6 +164,7 @@ fn probe(root: &Path) -> Option<Detect> {
             modules: Vec::new(),
             entry: Some(entry),
             note,
+            children: Vec::new(),
         });
     }
 
@@ -222,6 +237,7 @@ fn unknown(root: &Path) -> Detect {
         modules: Vec::new(),
         entry: None,
         note: reason,
+        children: Vec::new(),
     }
 }
 
@@ -379,7 +395,6 @@ mod tests {
     fn repo_root_with_one_android_subdir_is_recognized() {
         let scratch = Scratch::new("nested");
         android_files(&scratch, "AndroidApp");
-        scratch.write("WindowsReceiver/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n");
         scratch.write("README.md", "# 说明\n");
 
         let hit = detect(&scratch.root);
@@ -387,10 +402,11 @@ mod tests {
         assert_eq!(hit.root, scratch.root.join("AndroidApp"));
         assert_eq!(hit.modules, vec![Module { name: ":app".to_string(), installable: true }]);
         assert!(hit.note.contains("AndroidApp"), "note 应注明来源子目录：{}", hit.note);
+        assert!(hit.children.is_empty());
     }
 
     #[test]
-    fn repo_root_with_several_candidates_asks_user_to_pick_one() {
+    fn repo_root_with_several_candidates_becomes_a_container() {
         let scratch = Scratch::new("multi");
         android_files(&scratch, "Android");
         android_files(&scratch, "AndroidAlt");
@@ -398,7 +414,10 @@ mod tests {
         let hit = detect(&scratch.root);
         assert_eq!(hit.kind, ProjectKind::Unknown);
         assert_eq!(hit.root, scratch.root);
-        assert!(hit.note.contains("多个"), "note 应提示多候选：{}", hit.note);
+        assert_eq!(hit.children.len(), 2, "两个候选都该列出来");
+        assert!(hit.note.is_empty(), "容器不该再写「请直接添加其中一个」：{}", hit.note);
+        let names: Vec<String> = hit.children.iter().map(|c| name_of(&c.root)).collect();
+        assert_eq!(names, vec!["Android".to_string(), "AndroidAlt".to_string()]);
     }
 
     #[test]
@@ -407,6 +426,7 @@ mod tests {
         scratch.write("README.md", "# 空\n");
         let hit = detect(&scratch.root);
         assert_eq!(hit.kind, ProjectKind::Unknown);
+        assert!(hit.children.is_empty());
         assert!(hit.note.contains("未命中特征文件"));
     }
 
@@ -434,21 +454,59 @@ mod tests {
     }
 
     #[test]
-    fn repo_root_prefers_mobile_and_mentions_dotnet_alternative() {
+    fn container_lists_mobile_projects_first() {
         let scratch = Scratch::new("mixed");
+        android_files(&scratch, "WindowsShell");
+        scratch.write(
+            "WindowsReceiver/NotifyBridge.WindowsReceiver.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+        );
+        android_files(&scratch, "AndroidApp");
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::Unknown);
+        assert_eq!(hit.children.len(), 3);
+        assert_eq!(hit.children[0].kind, ProjectKind::Android, "移动端排前面");
+        assert_eq!(hit.children[1].kind, ProjectKind::Android);
+        assert_eq!(hit.children[2].kind, ProjectKind::DotNet, "C# 排后面");
+        // 同档按名字排
+        assert_eq!(name_of(&hit.children[0].root), "AndroidApp");
+        assert_eq!(name_of(&hit.children[1].root), "WindowsShell");
+    }
+
+    #[test]
+    fn pin_keeps_the_old_proxy_after_rules_change() {
+        let scratch = Scratch::new("pinned");
         android_files(&scratch, "AndroidApp");
         scratch.write(
             "WindowsReceiver/NotifyBridge.WindowsReceiver.csproj",
             "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
         );
 
-        let hit = detect(&scratch.root);
-        assert_eq!(hit.kind, ProjectKind::Android);
-        assert_eq!(hit.root, scratch.root.join("AndroidApp"));
-        assert!(
-            hit.note.contains("WindowsReceiver（C#）"),
-            "note 应提示可单独添加 C# 子工程：{}",
-            hit.note
+        // 不固定时是容器。
+        assert_eq!(detect(&scratch.root).kind, ProjectKind::Unknown);
+        // 固定到 WindowsReceiver 后沿用代理，不再因为「多候选」变成容器。
+        let pin = scratch.root.join("WindowsReceiver");
+        let hit = detect_pinned(&scratch.root, Some(&pin));
+        assert_eq!(hit.kind, ProjectKind::DotNet);
+        assert_eq!(hit.root, pin);
+        assert!(hit.children.is_empty());
+        assert!(hit.note.contains("WindowsReceiver"), "{}", hit.note);
+    }
+
+    #[test]
+    fn stale_pin_falls_back_to_the_normal_rule() {
+        let scratch = Scratch::new("stalepin");
+        android_files(&scratch, "AndroidApp");
+        scratch.write(
+            "WindowsReceiver/NotifyBridge.WindowsReceiver.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
         );
+
+        // 指向一个已经不在的目录：忽略 pin，走多候选 → 容器。
+        let pin = scratch.root.join("Gone");
+        let hit = detect_pinned(&scratch.root, Some(&pin));
+        assert_eq!(hit.kind, ProjectKind::Unknown);
+        assert_eq!(hit.children.len(), 2);
     }
 }

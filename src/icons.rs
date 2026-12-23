@@ -13,6 +13,7 @@ pub struct KindIcons {
     flutter: Option<Bitmap>,
     dotnet: Option<Bitmap>,
     unknown: Option<Bitmap>,
+    folder: Option<Bitmap>,
 }
 
 impl KindIcons {
@@ -22,6 +23,7 @@ impl KindIcons {
             flutter: decode(include_bytes!("../assets/icons/flutter.png")),
             dotnet: decode(include_bytes!("../assets/icons/dotnet.png")),
             unknown: decode(include_bytes!("../assets/icons/unknown.png")),
+            folder: decode(include_bytes!("../assets/icons/folder.png")),
         }
     }
 
@@ -32,6 +34,11 @@ impl KindIcons {
             ProjectKind::DotNet => self.dotnet.as_ref(),
             ProjectKind::Unknown => self.unknown.as_ref(),
         }
+    }
+
+    /// 容器行的图标：这行只是个装着工程的文件夹，不是「未识别」。
+    pub fn folder(&self) -> Option<&Bitmap> {
+        self.folder.as_ref()
     }
 }
 
