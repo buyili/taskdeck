@@ -4,6 +4,16 @@ Android / Flutter / C#（.NET）工程的构建操作台。添加工程目录后
 
 不做 VS Code 任务文件的解析，命令由程序内置模板维护，稳定可控。
 
+## 预览
+
+左栏是工程树，选中工程后右侧按类型给出按钮组，点一下就在下方输出区执行：
+
+![主界面](docs/preview.png)
+
+一个目录里并排放着多个工程时（如 `NotifyBridge` 下的 `AndroidApp` 与 `WindowsReceiver`），父目录收成一个分组行，文件夹图标表示开合，点子工程单独执行：
+
+![分组](docs/preview-group.png)
+
 ## 技术栈
 
 - Rust（edition 2021）
@@ -24,7 +34,9 @@ TaskDeck/
 ├── docs/
 │   ├── spec.md            功能规格说明书
 │   ├── ui-wireframe.md    界面线框图
-│   └── state-machine.md   页面状态机
+│   ├── state-machine.md   页面状态机
+│   ├── preview.png        README 主界面截图
+│   └── preview-group.png  README 分组行截图
 ├── packaging/windows/
 │   └── installer.nsi      NSIS 安装包脚本
 ├── scripts/
