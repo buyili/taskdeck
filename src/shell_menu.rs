@@ -27,12 +27,15 @@
 
 use std::process::{Command, Stdio};
 
-/// 右键对象与它传给程序的占位符：`*` 管文件，`Directory` 管文件夹，
+/// 菜单项都挂在 HKCU 的这个根下面，不需要管理员权限。
+const REG_ROOT: &str = "HKEY_CURRENT_USER\\Software\\Classes";
+
+/// 右键对象、它传给程序的占位符、设置页里的短名：`*` 管文件，`Directory` 管文件夹，
 /// `Directory\Background` 管文件夹里的空白处（那里没有 `%1`，用 `%V` 拿当前目录）。
-const SCOPES: [(&str, &str); 3] = [
-    ("*", "%1"),
-    ("Directory", "%1"),
-    ("Directory\\Background", "%V"),
+const SCOPES: [(&str, &str, &str); 3] = [
+    ("*", "%1", "文件"),
+    ("Directory", "%1", "文件夹"),
+    ("Directory\\Background", "%V", "空白处"),
 ];
 
 /// 当前构建模式对应的 key 与文案。
@@ -66,17 +69,28 @@ impl Menu {
     }
 
     fn path_for(&self, scope: &str) -> String {
-        format!(
-            "HKEY_CURRENT_USER\\Software\\Classes\\{scope}\\shell\\{}",
-            self.key
-        )
+        format!("{REG_ROOT}\\{scope}\\shell\\{}", self.key)
+    }
+
+    /// 去掉 `HKEY_CURRENT_USER\Software\Classes\` 前缀的注册表路径，
+    /// 设置页按 460 宽排，一行放得下（`Directory\Background\shell\TaskDeck`）。
+    fn short_path_for(&self, scope: &str) -> String {
+        format!("{scope}\\shell\\{}", self.key)
     }
 
     /// 要写的每一处菜单项：注册表路径 + 传给程序的占位符。
     pub fn scopes(&self) -> Vec<(String, &'static str)> {
         SCOPES
             .iter()
-            .map(|(scope, arg)| (self.path_for(scope), *arg))
+            .map(|(scope, arg, _)| (self.path_for(scope), *arg))
+            .collect()
+    }
+
+    /// 设置页展示用：每一处的中文短名 + 短注册表路径。
+    pub fn entries(&self) -> Vec<(&'static str, String)> {
+        SCOPES
+            .iter()
+            .map(|(scope, _, label)| (*label, self.short_path_for(scope)))
             .collect()
     }
 }
@@ -353,6 +367,24 @@ mod tests {
         } else {
             assert_eq!(menu.key, "TaskDeck");
         }
+    }
+
+    #[test]
+    fn entries_show_short_registry_names() {
+        // 设置页只放短路径，前缀单独一行说明
+        let menu = current();
+        let entries = menu.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].0, "文件");
+        assert_eq!(entries[0].1, format!("*\\shell\\{}", menu.key));
+        assert_eq!(entries[1].1, format!("Directory\\shell\\{}", menu.key));
+        assert_eq!(entries[2].0, "空白处");
+        assert_eq!(
+            entries[2].1,
+            format!("Directory\\Background\\shell\\{}", menu.key)
+        );
+        // 短路径去掉的正是这个前缀
+        assert_eq!(entries[0].1, menu.reg_path()[REG_ROOT.len() + 1..].to_string());
     }
 
     #[test]

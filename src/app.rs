@@ -1681,8 +1681,12 @@ impl TaskDeck {
                 let exe = shell_menu::exe_path();
                 let stale = self.menu_state.stale(&exe);
                 let menu = shell_menu::current();
-                ui.text(format!("菜单项「{}」（{} 构建）", menu.label, menu.mode))
+                ui.text(format!("菜单项「{}」", menu.label))
                     .text_sm()
+                    .text_color(theme.foreground);
+                ui.text(format!("构建 {} · 注册表键名 {}", menu.mode, menu.key))
+                    .text_sm()
+                    .selectable()
                     .text_color(theme.foreground);
                 match &self.menu_state {
                     shell_menu::State::Missing => {
@@ -1708,8 +1712,13 @@ impl TaskDeck {
                         }
                     }
                 }
-                for (key, _) in menu.scopes() {
-                    ui.text(key)
+                ui.text("注册表位置：HKCU\\Software\\Classes\\")
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+                for (label, key) in menu.entries() {
+                    // 三种名字 2~3 个字，补一个全角空格让路径左边对齐
+                    let pad = if label.chars().count() < 3 { "　" } else { "" };
+                    ui.text(format!("{label}{pad}　{key}"))
                         .text_sm()
                         .selectable()
                         .text_color(theme.muted_foreground);
