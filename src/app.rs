@@ -644,6 +644,12 @@ impl TaskDeck {
                         .text_color(theme.muted_foreground);
                 }
 
+                if let Some(entry) = &project.entry {
+                    ui.text(format!("入口 {}", entry))
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                }
+
                 if project.modules.len() > 1 {
                     ui.text("目标模块").text_sm().text_color(theme.muted_foreground);
                     ui.flow().w_fill().gap(6).children(|ui| {
@@ -1156,6 +1162,7 @@ fn build_project(path: PathBuf, name: String, module: Option<String>) -> Project
         kind: detect.kind,
         modules: detect.modules,
         module,
+        entry: detect.entry,
         note: detect.note,
     }
 }

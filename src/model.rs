@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub enum ProjectKind {
     Android,
     Flutter,
+    DotNet,
     Unknown,
 }
 
@@ -15,12 +16,23 @@ impl ProjectKind {
         match self {
             ProjectKind::Android => "Android",
             ProjectKind::Flutter => "Flutter",
+            ProjectKind::DotNet => "C#",
             ProjectKind::Unknown => "未知",
         }
     }
 
     pub fn is_known(self) -> bool {
         self != ProjectKind::Unknown
+    }
+
+    /// 下探子目录时多候选的取舍顺序：能出安装包的移动端工程优先，
+    /// 同一档里出现多个就交给用户自己挑。
+    pub fn rank(self) -> u8 {
+        match self {
+            ProjectKind::Android | ProjectKind::Flutter => 0,
+            ProjectKind::DotNet => 1,
+            ProjectKind::Unknown => 9,
+        }
     }
 }
 
@@ -47,6 +59,8 @@ pub struct Project {
     pub modules: Vec<Module>,
     /// 当前选中的模块（仅 Android 多模块有意义）。
     pub module: Option<String>,
+    /// 构建入口文件名（仅 C#/.NET：`.csproj` 或 `.sln`，相对 `build_root`）。
+    pub entry: Option<String>,
     /// 识别说明：失败原因或多模块提示。
     pub note: String,
 }
@@ -90,6 +104,10 @@ pub enum TaskAction {
     FlutterRun,
     FlutterApk,
     FlutterAab,
+    DotnetClean,
+    DotnetBuildDebug,
+    DotnetBuildRelease,
+    DotnetPublish,
 }
 
 impl TaskAction {
@@ -105,18 +123,28 @@ impl TaskAction {
             TaskAction::FlutterRun => "运行",
             TaskAction::FlutterApk => "编译 APK",
             TaskAction::FlutterAab => "编译 AAB",
+            TaskAction::DotnetClean => "清理",
+            TaskAction::DotnetBuildDebug => "编译 Debug",
+            TaskAction::DotnetBuildRelease => "编译 Release",
+            TaskAction::DotnetPublish => "发布 Release",
         }
     }
 
     pub fn group(self) -> &'static str {
         match self {
-            TaskAction::GradleClean | TaskAction::FlutterClean | TaskAction::FlutterPubGet => "辅助",
+            TaskAction::GradleClean
+            | TaskAction::FlutterClean
+            | TaskAction::FlutterPubGet
+            | TaskAction::DotnetClean => "辅助",
             TaskAction::GradleDebug
             | TaskAction::GradleRelease
+            | TaskAction::DotnetBuildDebug
+            | TaskAction::DotnetBuildRelease
             | TaskAction::FlutterApk
             | TaskAction::FlutterAab => "构建",
             TaskAction::GradleInstallDebug | TaskAction::GradleInstallRelease => "安装",
             TaskAction::FlutterRun => "运行",
+            TaskAction::DotnetPublish => "发布",
         }
     }
 
@@ -147,6 +175,13 @@ const FLUTTER_ACTIONS: &[TaskAction] = &[
     TaskAction::FlutterAab,
 ];
 
+const DOTNET_ACTIONS: &[TaskAction] = &[
+    TaskAction::DotnetClean,
+    TaskAction::DotnetBuildDebug,
+    TaskAction::DotnetBuildRelease,
+    TaskAction::DotnetPublish,
+];
+
 /// 某工程可用的动作集合（按模块能力裁剪）。
 pub fn actions_for(project: &Project) -> Vec<TaskAction> {
     match project.kind {
@@ -159,6 +194,7 @@ pub fn actions_for(project: &Project) -> Vec<TaskAction> {
                 .collect()
         }
         ProjectKind::Flutter => FLUTTER_ACTIONS.to_vec(),
+        ProjectKind::DotNet => DOTNET_ACTIONS.to_vec(),
         ProjectKind::Unknown => Vec::new(),
     }
 }
@@ -221,6 +257,35 @@ pub fn invocation(project: &Project, action: TaskAction) -> Invocation {
                 }
             }
         }
+        TaskAction::DotnetClean
+        | TaskAction::DotnetBuildDebug
+        | TaskAction::DotnetBuildRelease
+        | TaskAction::DotnetPublish => {
+            let mut args: Vec<String> = vec![match action {
+                TaskAction::DotnetClean => "clean",
+                TaskAction::DotnetPublish => "publish",
+                _ => "build",
+            }
+            .to_string()];
+            if let Some(entry) = &project.entry {
+                args.push(entry.clone());
+            }
+            if action != TaskAction::DotnetClean {
+                args.push("-c".to_string());
+                args.push(
+                    match action {
+                        TaskAction::DotnetBuildDebug => "Debug",
+                        _ => "Release",
+                    }
+                    .to_string(),
+                );
+            }
+            // dotnet 是 exe，不用 cmd 包一层；进程创建时隐藏控制台窗口。
+            Invocation {
+                program: "dotnet".to_string(),
+                args,
+            }
+        }
         _ => {
             let args: Vec<String> = match action {
                 TaskAction::FlutterPubGet => vec!["pub".into(), "get".into()],
@@ -243,5 +308,58 @@ pub fn invocation(project: &Project, action: TaskAction) -> Invocation {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(kind: ProjectKind, entry: Option<&str>) -> Project {
+        Project {
+            id: "d:\\demo".to_string(),
+            path: PathBuf::from("D:\\demo"),
+            build_root: PathBuf::from("D:\\demo"),
+            display_name: "demo".to_string(),
+            kind,
+            modules: Vec::new(),
+            module: None,
+            entry: entry.map(|value| value.to_string()),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn dotnet_build_carries_entry_and_configuration() {
+        let demo = project(ProjectKind::DotNet, Some("App.csproj"));
+        assert_eq!(
+            invocation(&demo, TaskAction::DotnetBuildDebug).display(),
+            "dotnet build App.csproj -c Debug"
+        );
+        assert_eq!(
+            invocation(&demo, TaskAction::DotnetPublish).display(),
+            "dotnet publish App.csproj -c Release"
+        );
+        assert_eq!(
+            invocation(&demo, TaskAction::DotnetClean).display(),
+            "dotnet clean App.csproj"
+        );
+    }
+
+    #[test]
+    fn dotnet_actions_have_no_device_requirement() {
+        for action in DOTNET_ACTIONS {
+            assert!(!action.needs_device(), "{} 不该要求设备", action.label());
+        }
+        assert_eq!(DOTNET_ACTIONS.len(), actions_for(&project(ProjectKind::DotNet, None)).len());
+    }
+
+    #[test]
+    fn dotnet_without_entry_still_builds() {
+        let demo = project(ProjectKind::DotNet, None);
+        assert_eq!(
+            invocation(&demo, TaskAction::DotnetBuildRelease).display(),
+            "dotnet build -c Release"
+        );
     }
 }

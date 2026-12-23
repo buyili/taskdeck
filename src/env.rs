@@ -18,18 +18,25 @@ pub struct EnvReport {
     pub flutter: Option<PathBuf>,
     pub adb: Option<PathBuf>,
     pub android_sdk: Option<PathBuf>,
+    pub dotnet: Option<PathBuf>,
+    /// `dotnet` 根目录下的 `sdk\`（有版本子目录）。只有运行时没有 SDK 时为空，
+    /// 此时 `dotnet build` 跑不起来。
+    pub dotnet_sdk: Option<PathBuf>,
     /// 检测耗时较长的项（flutter --version）失败原因。
     pub note: String,
 }
 
 impl EnvReport {
     pub fn check(project: &Project) -> Self {
+        let dotnet = which("dotnet");
         let mut report = EnvReport {
             wrapper: wrapper_path(&project.build_root),
             java: which("java"),
             flutter: which("flutter"),
             adb: which("adb"),
             android_sdk: android_sdk(&project.build_root),
+            dotnet_sdk: dotnet_sdk(dotnet.as_deref()),
+            dotnet,
             note: String::new(),
         };
         if project.kind == ProjectKind::Flutter && report.flutter.is_none() {
@@ -41,20 +48,29 @@ impl EnvReport {
     /// 返回与某工程相关的缺失项说明。
     pub fn warnings(&self, project: &Project) -> Vec<String> {
         let mut out = Vec::new();
+        let mobile = matches!(project.kind, ProjectKind::Android | ProjectKind::Flutter);
         if project.kind == ProjectKind::Android && self.wrapper.is_none() {
             out.push("缺少 Gradle Wrapper（gradlew.bat），先在工程根目录执行 gradle wrapper".to_string());
         }
-        if self.java.is_none() {
+        if mobile && self.java.is_none() {
             out.push("未找到 JDK（java），Android 构建会失败".to_string());
         }
-        if project.kind == ProjectKind::Android && self.android_sdk.is_none() {
+        if mobile && self.android_sdk.is_none() {
             out.push("未配置 Android SDK（ANDROID_HOME / local.properties）".to_string());
         }
         if project.kind == ProjectKind::Flutter && self.flutter.is_none() {
             out.push("未找到 Flutter SDK（flutter）".to_string());
         }
-        if self.adb.is_none() {
+        if mobile && self.adb.is_none() {
             out.push("未找到 adb，安装与运行动作不可用".to_string());
+        }
+        if project.kind == ProjectKind::DotNet && self.dotnet.is_none() {
+            out.push("未找到 .NET SDK（dotnet），C# 工程无法编译".to_string());
+        } else if project.kind == ProjectKind::DotNet && self.dotnet_sdk.is_none() {
+            out.push(
+                "只找到 .NET 运行时、没有 SDK（dotnet 根目录下缺 sdk），dotnet build 无法执行；装好 .NET SDK 后重启 TaskDeck"
+                    .to_string(),
+            );
         }
         out
     }
@@ -64,6 +80,7 @@ impl EnvReport {
         let base = match project.kind {
             ProjectKind::Android => self.wrapper.is_some() && self.java.is_some(),
             ProjectKind::Flutter => self.flutter.is_some(),
+            ProjectKind::DotNet => self.dotnet.is_some() && self.dotnet_sdk.is_some(),
             ProjectKind::Unknown => false,
         };
         base && (!action.needs_device() || self.adb.is_some())
@@ -101,6 +118,35 @@ fn android_sdk(root: &std::path::Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// `dotnet` 根目录下的 `sdk\` 有版本子目录，才算装了 SDK。
+/// 只看文件系统，不起进程（`dotnet --list-sdks` 会闪控制台）。
+fn dotnet_sdk(dotnet: Option<&std::path::Path>) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = dotnet.and_then(|exe| exe.parent()) {
+        roots.push(dir.to_path_buf());
+    }
+    if let Some(root) = std::env::var_os("DOTNET_ROOT") {
+        roots.push(PathBuf::from(root));
+    }
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        roots.push(PathBuf::from(program_files).join("dotnet"));
+    }
+    roots.iter().find_map(|root| sdk_dir_in(root))
+}
+
+/// 单一根目录的判定：`<root>\sdk\<版本>` 至少有一个目录。
+fn sdk_dir_in(root: &std::path::Path) -> Option<PathBuf> {
+    let sdk = root.join("sdk");
+    let has_version = std::fs::read_dir(&sdk)
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        })
+        .unwrap_or(false);
+    has_version.then_some(sdk)
 }
 
 /// 工具查找结果缓存。同一进程里 `PATH` 不会变，所以 `key` 相同时直接复用。
@@ -273,5 +319,20 @@ mod tests {
         let second = which("where");
         assert_eq!(first, second);
         assert!(first.as_ref().map(|p| p.is_file()).unwrap_or(true));
+    }
+
+    #[test]
+    fn sdk_dir_needs_a_version_dir() {
+        let root = scratch("dotnet-sdk");
+        std::fs::write(root.join("dotnet.exe"), b"x").unwrap();
+        // 只有 dotnet.exe、没有 sdk\：运行时而已
+        assert_eq!(sdk_dir_in(&root), None);
+        // sdk\ 存在但空目录：仍不算
+        std::fs::create_dir_all(root.join("sdk")).unwrap();
+        assert_eq!(sdk_dir_in(&root), None);
+        // 有版本目录才算装了 SDK
+        std::fs::create_dir_all(root.join("sdk").join("8.0.100")).unwrap();
+        assert!(same(sdk_dir_in(&root), &root.join("sdk")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -23,6 +23,8 @@ pub struct Detect {
     /// 真正命中的目录。仓库根下没有特征、由子目录提供时，这里会是子目录。
     pub root: PathBuf,
     pub modules: Vec<Module>,
+    /// C#/.NET 工程的构建入口（`.csproj` 或 `.sln` 文件名）。
+    pub entry: Option<String>,
     pub note: String,
 }
 
@@ -39,39 +41,65 @@ pub fn detect(root: &Path) -> Detect {
             hits.push(hit);
         }
     }
-    match hits.len() {
-        0 => unknown(root),
-        1 => {
-            let mut hit = hits.pop().expect("len == 1");
-            let child = hit
-                .root
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            hit.note = if hit.note.is_empty() {
-                format!("特征文件在子目录 {child} 里，已按它识别")
-            } else {
-                format!("特征文件在子目录 {child} 里，已按它识别；{}", hit.note)
-            };
-            hit
-        }
-        _ => {
-            let names: Vec<String> = hits
-                .iter()
-                .filter_map(|hit| hit.root.file_name())
-                .map(|name| name.to_string_lossy().to_string())
-                .collect();
-            Detect {
-                kind: ProjectKind::Unknown,
-                root: root.to_path_buf(),
-                modules: Vec::new(),
-                note: format!(
-                    "子目录里有多个可识别工程（{}），请直接添加其中一个",
-                    names.join(" / ")
-                ),
-            }
-        }
+    if hits.is_empty() {
+        return unknown(root);
     }
+
+    // 多候选时按 rank 挑一档：移动端工程优先，同档里出现多个才让用户自己选。
+    let best_rank = hits.iter().map(|hit| hit.kind.rank()).min().unwrap_or(0);
+    let mut best: Vec<Detect> = hits
+        .into_iter()
+        .filter(|hit| hit.kind.rank() == best_rank)
+        .collect();
+    if best.len() > 1 {
+        let names: Vec<String> = best
+            .iter()
+            .filter_map(|hit| hit.root.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .collect();
+        return Detect {
+            kind: ProjectKind::Unknown,
+            root: root.to_path_buf(),
+            modules: Vec::new(),
+            entry: None,
+            note: format!(
+                "子目录里有多个可识别工程（{}），请直接添加其中一个",
+                names.join(" / ")
+            ),
+        };
+    }
+
+    let mut hit = best.pop().expect("len == 1");
+    let child = hit
+        .root
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // 被 rank 挤掉的其它子工程，列出来让用户知道可以单独添加。
+    let others: Vec<String> = subdirs(root)
+        .into_iter()
+        .filter(|dir| dir != &hit.root)
+        .filter_map(|dir| probe(&dir).map(|other| (dir, other.kind)))
+        .map(|(dir, kind)| {
+            format!(
+                "{}（{}）",
+                dir.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                kind.label()
+            )
+        })
+        .collect();
+    let mut note = if hit.note.is_empty() {
+        format!("特征文件在子目录 {child} 里，已按它识别")
+    } else {
+        format!("特征文件在子目录 {child} 里，已按它识别；{}", hit.note)
+    };
+    if !others.is_empty() {
+        note.push_str(&format!("；另有 {} 可单独添加", others.join("、")));
+    }
+    hit.note = note;
+    hit
 }
 
 /// 只判一个目录，不下探。命中返回 `kind != Unknown` 的结果。
@@ -91,6 +119,7 @@ fn probe(root: &Path) -> Option<Detect> {
                 kind: ProjectKind::Flutter,
                 root: root.to_path_buf(),
                 modules: Vec::new(),
+                entry: None,
                 note: String::new(),
             });
         }
@@ -108,11 +137,58 @@ fn probe(root: &Path) -> Option<Detect> {
             kind: ProjectKind::Android,
             root: root.to_path_buf(),
             modules,
+            entry: None,
+            note,
+        });
+    }
+
+    // 3. C#/.NET：目录里有 .csproj 或 .sln。
+    if let Some((entry, note)) = dotnet_entry(root) {
+        return Some(Detect {
+            kind: ProjectKind::DotNet,
+            root: root.to_path_buf(),
+            modules: Vec::new(),
+            entry: Some(entry),
             note,
         });
     }
 
     None
+}
+
+/// 找 C# 工程的构建入口：优先唯一的 `.csproj`，没有就退回 `.sln`。
+fn dotnet_entry(root: &Path) -> Option<(String, String)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return None;
+    };
+    let mut projects: Vec<String> = Vec::new();
+    let mut solutions: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_lowercase();
+        if lower.ends_with(".csproj") {
+            projects.push(name);
+        } else if lower.ends_with(".sln") {
+            solutions.push(name);
+        }
+    }
+    projects.sort();
+    solutions.sort();
+
+    if projects.len() == 1 {
+        return Some((projects.pop().expect("len == 1"), String::new()));
+    }
+    if projects.len() > 1 {
+        let first = projects[0].clone();
+        return Some((
+            first,
+            format!("{} 个 .csproj，默认用第一个", projects.len()),
+        ));
+    }
+    solutions.pop().map(|name| (name, String::new()))
 }
 
 /// 根目录本身什么都不是时的说明，把缺什么列清楚。
@@ -137,12 +213,14 @@ fn unknown(root: &Path) -> Detect {
         reason.push_str("缺少 src/main/AndroidManifest.xml；");
     }
     if !pubspec.is_file() {
-        reason.push_str("缺少 pubspec.yaml");
+        reason.push_str("缺少 pubspec.yaml；");
     }
+    reason.push_str("也没有 .csproj/.sln");
     Detect {
         kind: ProjectKind::Unknown,
         root: root.to_path_buf(),
         modules: Vec::new(),
+        entry: None,
         note: reason,
     }
 }
@@ -330,5 +408,47 @@ mod tests {
         let hit = detect(&scratch.root);
         assert_eq!(hit.kind, ProjectKind::Unknown);
         assert!(hit.note.contains("未命中特征文件"));
+    }
+
+    #[test]
+    fn csproj_is_recognized_as_dotnet() {
+        let scratch = Scratch::new("csproj");
+        scratch.write("NotifyBridge.WindowsReceiver.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n");
+        scratch.write("Program.cs", "class P {}\n");
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::DotNet);
+        assert_eq!(hit.root, scratch.root);
+        assert_eq!(hit.entry.as_deref(), Some("NotifyBridge.WindowsReceiver.csproj"));
+        assert!(hit.note.is_empty());
+    }
+
+    #[test]
+    fn sln_is_used_when_no_csproj() {
+        let scratch = Scratch::new("sln");
+        scratch.write("Solution.sln", "Microsoft Visual Studio Solution File\n");
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::DotNet);
+        assert_eq!(hit.entry.as_deref(), Some("Solution.sln"));
+    }
+
+    #[test]
+    fn repo_root_prefers_mobile_and_mentions_dotnet_alternative() {
+        let scratch = Scratch::new("mixed");
+        android_files(&scratch, "AndroidApp");
+        scratch.write(
+            "WindowsReceiver/NotifyBridge.WindowsReceiver.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+        );
+
+        let hit = detect(&scratch.root);
+        assert_eq!(hit.kind, ProjectKind::Android);
+        assert_eq!(hit.root, scratch.root.join("AndroidApp"));
+        assert!(
+            hit.note.contains("WindowsReceiver（C#）"),
+            "note 应提示可单独添加 C# 子工程：{}",
+            hit.note
+        );
     }
 }
