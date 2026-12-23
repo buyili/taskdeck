@@ -78,7 +78,7 @@ jobs:
 
       - name: 留存产物（手动触发）
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: taskdeck-dist
           if-no-files-found: error
