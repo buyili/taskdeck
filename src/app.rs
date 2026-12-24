@@ -22,6 +22,7 @@ use crate::shell_menu;
 use crate::store::{self, Saved, SavedProject};
 use crate::update::{self, Release};
 use crate::version;
+use crate::winc;
 
 const LOG_LIMIT: usize = 5000;
 /// 单个任务至少保留的行数：总量按活跃任务数均分时的下限，
@@ -157,6 +158,7 @@ struct TreeRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowAction {
     OpenDir,
+    OpenInWinc,
     CopyPath,
     Rename,
     Redetect,
@@ -174,13 +176,23 @@ struct RowMenuEntry {
 }
 
 /// 某一行该出哪些菜单项。抽成纯函数，菜单内容（顺序、禁用、红字）才能单测。
-fn row_menu(container: bool, implicit: bool, collapsed: bool) -> Vec<RowMenuEntry> {
+///
+/// `winc` 是这台机器上有没有 Winc：没有就把那一项置灰，不点进去才报错。
+fn row_menu(container: bool, implicit: bool, collapsed: bool, winc: bool) -> Vec<RowMenuEntry> {
     let mut entries = vec![
         RowMenuEntry {
             label: "打开目录",
             action: Some(RowAction::OpenDir),
             danger: false,
             disabled: false,
+        },
+        // 跟「打开目录」配对：一个在资源管理器里看，一个直接开工程。
+        // 子工程也能用——交给 Winc 的是它自己的构建根，不是父目录。
+        RowMenuEntry {
+            label: "在 Winc 中打开",
+            action: Some(RowAction::OpenInWinc),
+            danger: false,
+            disabled: !winc,
         },
         RowMenuEntry {
             label: "复制路径",
@@ -1334,7 +1346,12 @@ impl TaskDeck {
             self.selected = Some(index);
         }
         let chosen = ui.context_menu(&response).children(|ui| {
-            for entry in row_menu(container, implicit, row.toggle.unwrap_or(false)) {
+            for entry in row_menu(
+                container,
+                implicit,
+                row.toggle.unwrap_or(false),
+                winc::available(),
+            ) {
                 let Some(action) = entry.action else {
                     ui.menu_separator();
                     continue;
@@ -1367,6 +1384,20 @@ impl TaskDeck {
                     self.status_line = error;
                 }
             },
+            RowAction::OpenInWinc => {
+                // 目录被删过一层时退回最近的已存在目录，和「打开目录」一致
+                let dir = nearest_existing_dir(&project.path)
+                    .unwrap_or_else(|| project.path.clone());
+                match winc::open(&dir) {
+                    Ok(opened) => {
+                        self.status_line = format!("已在 Winc 中打开 {}", opened.display());
+                    }
+                    Err(error) => {
+                        self.push_log(Tone::Err, error.clone());
+                        self.status_line = error;
+                    }
+                }
+            }
             RowAction::CopyPath => {
                 let path = project.path.display().to_string();
                 ui.copy_text(path.clone());
@@ -2817,12 +2848,13 @@ mod tests {
 
     #[test]
     fn row_menu_puts_remove_last_and_in_red() {
-        let entries = row_menu(false, false, false);
+        let entries = row_menu(false, false, false, true);
         let actions: Vec<_> = entries.iter().filter_map(|entry| entry.action).collect();
         assert_eq!(
             actions,
             vec![
                 RowAction::OpenDir,
+                RowAction::OpenInWinc,
                 RowAction::CopyPath,
                 RowAction::Rename,
                 RowAction::Redetect,
@@ -2839,8 +2871,28 @@ mod tests {
     }
 
     #[test]
+    fn winc_item_follows_open_dir_and_goes_gray_without_winc() {
+        let entries = row_menu(false, false, false, true);
+        let index = entries
+            .iter()
+            .position(|entry| entry.action == Some(RowAction::OpenInWinc))
+            .expect("有 Winc 项");
+        assert_eq!(entries[index].label, "在 Winc 中打开");
+        assert!(!entries[index].disabled);
+        // 紧跟在「打开目录」后面，两个「打开」挨着好找
+        assert_eq!(entries[index - 1].action, Some(RowAction::OpenDir));
+        // 装了才亮：没装就置灰，别让人点进去才看到报错
+        let without = row_menu(false, false, false, false);
+        let item = without
+            .iter()
+            .find(|entry| entry.action == Some(RowAction::OpenInWinc))
+            .expect("有 Winc 项");
+        assert!(item.disabled);
+    }
+
+    #[test]
     fn row_menu_disables_rename_and_remove_for_implicit_children() {
-        let entries = row_menu(false, true, false);
+        let entries = row_menu(false, true, false, true);
         let rename = entries
             .iter()
             .find(|entry| entry.action == Some(RowAction::Rename))
@@ -2853,16 +2905,16 @@ mod tests {
 
     #[test]
     fn only_container_rows_get_a_toggle_item() {
-        assert!(row_menu(false, false, false)
+        assert!(row_menu(false, false, false, true)
             .iter()
             .all(|entry| entry.action != Some(RowAction::Toggle)));
-        let collapsed = row_menu(true, false, true);
+        let collapsed = row_menu(true, false, true, true);
         let toggle = collapsed
             .iter()
             .find(|entry| entry.action == Some(RowAction::Toggle))
             .expect("容器行有折叠项");
         assert_eq!(toggle.label, "展开分组");
-        let expanded = row_menu(true, false, false);
+        let expanded = row_menu(true, false, false, true);
         let toggle = expanded
             .iter()
             .find(|entry| entry.action == Some(RowAction::Toggle))

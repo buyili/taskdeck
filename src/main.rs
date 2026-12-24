@@ -17,6 +17,7 @@ mod shell_menu;
 mod store;
 mod update;
 mod version;
+mod winc;
 
 use std::path::{Path, PathBuf};
 

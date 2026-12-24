@@ -257,9 +257,11 @@ fn read_value(key: &str, name: &str) -> Option<String> {
     None
 }
 
-/// 读一个子键的默认值；键不存在返回 `None`。
 /// 读一个子键的默认值；键或值不存在返回 `None`。
-fn read_default(key: &str) -> Option<String> {
+///
+/// 顺着 `winc` 也用：`App Paths\winc.exe` 的默认值就是 `winc.exe` 的完整路径，
+/// 那边借这里现成的 `reg.exe` 调用和 GBK 解码，省得再写一份。
+pub(crate) fn read_default(key: &str) -> Option<String> {
     let (code, output) = run_reg(&["query", key, "/ve"]);
     if code != 0 {
         return None;
