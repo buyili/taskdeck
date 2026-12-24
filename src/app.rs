@@ -22,6 +22,9 @@ use crate::update::{self, Release};
 use crate::version;
 
 const LOG_LIMIT: usize = 5000;
+/// 单个任务至少保留的行数：总量按活跃任务数均分时的下限，
+/// 防止同时跑 4 个任务时每个只剩一千多行看不见上下文。
+const MIN_JOB_LOG: usize = 600;
 /// 中止后等待退出事件的兜底时长。
 const ABORT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -58,14 +61,24 @@ enum Tone {
 struct LogLine {
     tone: Tone,
     text: String,
+    /// 这行属于哪个任务；`None` 是界面自己说的话（版本、错误提示等）。
+    job: Option<u64>,
 }
 
-struct Running {
+/// 一次任务执行：一个子进程 + 一条输出通道。
+///
+/// 全局只有一份 `jobs`，同一个工程同时最多一条（互斥由调度层保证）。
+/// `stopping` 记在中止请求的时刻，兜底计时按它算，不再用全局标量。
+struct Job {
+    /// 递增序号：日志分流、「中止这一个」都按它认。
+    id: u64,
     project: String,
     action: TaskAction,
     pid: u32,
     started: Instant,
     rx: Receiver<RunEvent>,
+    /// 已发出中止请求的时刻；`None` 表示还在正常跑。
+    stopping: Option<Instant>,
 }
 
 pub struct TaskDeck {
@@ -73,9 +86,10 @@ pub struct TaskDeck {
     selected: Option<usize>,
     env: HashMap<String, EnvReport>,
     logs: Vec<LogLine>,
-    running: Option<Running>,
-    aborting: bool,
-    abort_at: Option<Instant>,
+    /// 正在跑的任务。并行上限由调度层卡（P1 阶段仍为 1），这里只负责装。
+    jobs: Vec<Job>,
+    /// 下一个任务的序号。
+    next_job_id: u64,
     outcome: HashMap<String, Outcome>,
     left_width: f32,
     console_height: f32,
@@ -217,9 +231,8 @@ impl TaskDeck {
             selected: None,
             env: HashMap::new(),
             logs: Vec::new(),
-            running: None,
-            aborting: false,
-            abort_at: None,
+            jobs: Vec::new(),
+            next_job_id: 1,
             outcome: HashMap::new(),
             left_width: saved.left_width,
             console_height: saved.console_height,
@@ -349,13 +362,9 @@ impl TaskDeck {
             let removed = self.projects.remove(i);
             self.env.remove(&removed.id);
             self.outcome.remove(&removed.id);
-            if self
-                .running
-                .as_ref()
-                .map(|r| r.project == removed.id)
-                .unwrap_or(false)
-            {
-                self.stop_running();
+            if let Some(job) = self.job_for(&removed.id) {
+                let id = job.id;
+                self.stop_job(id);
             }
         }
         let kept = old.id.clone();
@@ -422,13 +431,9 @@ impl TaskDeck {
             let removed = self.projects.remove(i);
             self.env.remove(&removed.id);
             self.outcome.remove(&removed.id);
-            if self
-                .running
-                .as_ref()
-                .map(|r| r.project == removed.id)
-                .unwrap_or(false)
-            {
-                self.stop_running();
+            if let Some(job) = self.job_for(&removed.id) {
+                let id = job.id;
+                self.stop_job(id);
             }
         }
         // 显式添加过的子项提升为顶层，不跟着父一起消失
@@ -512,24 +517,62 @@ impl TaskDeck {
         }
     }
 
+    /// 界面自己说的话（不属于任何任务）。
     fn push_log(&mut self, tone: Tone, text: impl Into<String>) {
-        if self.logs.len() >= LOG_LIMIT {
+        self.push_lines(None, [(tone, text.into())]);
+    }
+
+    /// 记一条属于某个任务的输出。
+    fn push_job_log(&mut self, job: u64, tone: Tone, text: impl Into<String>) {
+        self.push_lines(Some(job), [(tone, text.into())]);
+    }
+
+    /// 一批行一次入账，然后统一裁剪：逐行调用裁剪的话，5000 行的扫描会跟着行数跑。
+    fn push_lines(&mut self, job: Option<u64>, lines: impl IntoIterator<Item = (Tone, String)>) {
+        for (tone, text) in lines {
+            self.logs.push(LogLine { tone, text, job });
+        }
+        self.trim_logs(job);
+    }
+
+    /// 每个任务能留多少行：总量按活跃任务数均分。
+    /// 只有一个任务时预算正好是 `LOG_LIMIT`，和单任务时代保留的行数一模一样。
+    fn job_log_budget(&self) -> usize {
+        let active = self.jobs.len().max(1);
+        (LOG_LIMIT / active).max(MIN_JOB_LOG)
+    }
+
+    /// 总量封顶 + 单个任务封顶。并行后两者都要有：总量防内存，单任务防挤出。
+    fn trim_logs(&mut self, job: Option<u64>) {
+        while self.logs.len() > LOG_LIMIT {
             self.logs.remove(0);
         }
-        self.logs.push(LogLine {
-            tone,
-            text: text.into(),
-        });
+        let Some(job) = job else { return };
+        let budget = self.job_log_budget();
+        let mut count = self.logs.iter().filter(|line| line.job == Some(job)).count();
+        while count > budget {
+            let Some(at) = self.logs.iter().position(|line| line.job == Some(job)) else {
+                break;
+            };
+            self.logs.remove(at);
+            count -= 1;
+        }
     }
 
     // ---------- 任务 ----------
+
+    /// 这个工程正在跑的任务。
+    fn job_for(&self, project: &str) -> Option<&Job> {
+        self.jobs.iter().find(|job| job.project == project)
+    }
 
     fn start(&mut self, action: TaskAction) {
         let Some(index) = self.selected else { return };
         let Some(project) = self.projects.get(index) else {
             return;
         };
-        if self.running.is_some() {
+        // 上限仍为 1：调度层（队列、车道）在 P2 接手，这里只挡住超额启动。
+        if !self.jobs.is_empty() {
             self.status_line = "已有任务在运行，先中止或等待完成".to_string();
             return;
         }
@@ -545,17 +588,23 @@ impl TaskDeck {
         let id = project.id.clone();
         match runner::start(&invocation.program, &invocation.args, &cwd) {
             Ok((pid, rx)) => {
-                self.push_log(Tone::Cmd, format!("> {command}"));
-                self.push_log(Tone::Normal, format!("工作目录 {}", cwd.display()));
-                self.running = Some(Running {
+                let job = self.next_job_id;
+                self.next_job_id += 1;
+                self.push_job_log(job, Tone::Cmd, format!("> {command}"));
+                self.push_job_log(
+                    job,
+                    Tone::Normal,
+                    format!("工作目录 {}", cwd.display()),
+                );
+                self.jobs.push(Job {
+                    id: job,
                     project: id,
                     action,
                     pid,
                     started: Instant::now(),
                     rx,
+                    stopping: None,
                 });
-                self.aborting = false;
-                self.abort_at = None;
                 self.status_line = format!("{} 已启动", action.label());
             }
             Err(error) => {
@@ -586,35 +635,47 @@ impl TaskDeck {
         }
     }
 
-    fn stop_running(&mut self) {
-        let pending = self
-            .running
-            .as_ref()
-            .map(|run| (run.pid, run.action.label(), run.project.clone()));
-        if let Some((pid, label, project)) = pending {
-            runner::stop(pid);
-            self.push_log(Tone::Warn, format!("已请求中止 {label}"));
-            self.status_line = format!("{label} 正在中止");
-            self.outcome.insert(project, Outcome::Aborted);
+    /// 中止某一个任务；别的任务不受影响。
+    fn stop_job(&mut self, id: u64) {
+        let Some((pid, label, project)) = self
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| (job.pid, job.action.label(), job.project.clone()))
+        else {
+            return;
+        };
+        runner::stop(pid);
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+            job.stopping = Some(Instant::now());
         }
-        self.aborting = true;
-        self.abort_at = Some(Instant::now());
+        self.push_job_log(id, Tone::Warn, format!("已请求中止 {label}"));
+        self.status_line = format!("{label} 正在中止");
+        self.outcome.insert(project, Outcome::Aborted);
     }
 
-    /// 中止后迟迟收不到退出事件时的兜底：清掉运行态，避免界面停在“正在中止”。
-    fn settle_abort(&mut self) {
-        let Some(at) = self.abort_at else { return };
-        if at.elapsed() < ABORT_TIMEOUT {
-            return;
-        }
-        if let Some(run) = self.running.take() {
-            let text = format!("{} 已中止", run.action.label());
-            self.push_log(Tone::Warn, text.clone());
+    /// 中止后迟迟收不到退出事件时的兜底：清掉这条运行态，避免界面停在“正在中止”。
+    fn settle_stopping(&mut self) {
+        let expired: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.stopping
+                    .map(|at| at.elapsed() >= ABORT_TIMEOUT)
+                    .unwrap_or(false)
+            })
+            .map(|job| job.id)
+            .collect();
+        for id in expired {
+            let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
+                continue;
+            };
+            let job = self.jobs.remove(at);
+            let text = format!("{} 已中止", job.action.label());
+            self.push_job_log(id, Tone::Warn, text.clone());
             self.status_line = text;
-            self.outcome.insert(run.project, Outcome::Aborted);
+            self.outcome.insert(job.project, Outcome::Aborted);
         }
-        self.aborting = false;
-        self.abort_at = None;
     }
 
     // ---------- 更新 ----------
@@ -630,8 +691,8 @@ impl TaskDeck {
     }
 
     fn begin_download(&mut self, asset: update::Asset) {
-        // 自更新会覆盖 exe 并退出进程，跑任务时绝对不能动手
-        if self.running.is_some() {
+        // 自更新会覆盖 exe 并退出进程，跑任务时绝对不能动手（并行后要等所有任务）
+        if !self.jobs.is_empty() {
             self.status_line = "有任务正在执行，等它结束再更新".to_string();
             return;
         }
@@ -730,55 +791,56 @@ impl TaskDeck {
 
     fn poll(&mut self) {
         self.poll_incoming();
-        self.settle_abort();
-        let Some(run) = self.running.as_mut() else {
-            return;
-        };
-        let mut exit = None;
-        loop {
-            match run.rx.try_recv() {
-                Ok(RunEvent::Line(text)) => {
-                    let tone = classify(&text);
-                    if self.logs.len() >= LOG_LIMIT {
-                        self.logs.remove(0);
-                    }
-                    self.logs.push(LogLine { tone, text });
-                }
-                Ok(RunEvent::Exit(code)) => {
-                    exit = Some(code);
-                    break;
-                }
-                Err(_) => break,
+        self.settle_stopping();
+
+        // 先把所有任务的管道收干、收进临时表，再统一入账：
+        // 边遍历 `jobs` 边改 `logs` 会和借用检查打架，并行之后更绕不开。
+        let mut lines: Vec<(u64, String)> = Vec::new();
+        let mut exits: Vec<(u64, Option<i32>)> = Vec::new();
+        for job in &self.jobs {
+            if let Some(code) = drain_job(job, &mut lines) {
+                exits.push((job.id, code));
             }
         }
-        if let Some(code) = exit {
-            let run = self.running.take().expect("running");
-            let outcome = if self.aborting {
-                Outcome::Aborted
-            } else if code == Some(0) {
-                Outcome::Ok
-            } else {
-                Outcome::Failed
-            };
-            let elapsed = run.started.elapsed().as_secs();
-            let text = match outcome {
-                Outcome::Ok => format!("{} 完成，用时 {elapsed}s", run.action.label()),
-                Outcome::Failed => format!(
-                    "{} 失败，退出码 {}，用时 {elapsed}s",
-                    run.action.label(),
-                    code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
-                ),
-                Outcome::Aborted => format!("{} 已中止，用时 {elapsed}s", run.action.label()),
-            };
-            let tone = match outcome {
-                Outcome::Ok => Tone::Normal,
-                _ => Tone::Err,
-            };
-            self.push_log(tone, text.clone());
-            self.status_line = text;
-            self.outcome.insert(run.project, outcome);
-            self.aborting = false;
+        for (job, text) in lines {
+            let tone = classify(&text);
+            self.push_job_log(job, tone, text);
         }
+        for (job, code) in exits {
+            self.finish_job(job, code);
+        }
+    }
+
+    /// 收口一条任务：定结果、写摘要、记工程状态。
+    fn finish_job(&mut self, id: u64, code: Option<i32>) {
+        let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
+            return;
+        };
+        let job = self.jobs.remove(at);
+        let outcome = if job.stopping.is_some() {
+            Outcome::Aborted
+        } else if code == Some(0) {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        };
+        let elapsed = job.started.elapsed().as_secs();
+        let text = match outcome {
+            Outcome::Ok => format!("{} 完成，用时 {elapsed}s", job.action.label()),
+            Outcome::Failed => format!(
+                "{} 失败，退出码 {}，用时 {elapsed}s",
+                job.action.label(),
+                code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
+            ),
+            Outcome::Aborted => format!("{} 已中止，用时 {elapsed}s", job.action.label()),
+        };
+        let tone = match outcome {
+            Outcome::Ok => Tone::Normal,
+            _ => Tone::Err,
+        };
+        self.push_job_log(id, tone, text.clone());
+        self.status_line = text;
+        self.outcome.insert(job.project, outcome);
     }
 
     // ---------- UI ----------
@@ -1070,7 +1132,7 @@ impl TaskDeck {
         let Some(project) = self.projects.get(index) else {
             return theme.muted_foreground;
         };
-        if self.running.as_ref().map(|r| r.project == project.id).unwrap_or(false) {
+        if self.job_for(&project.id).is_some() {
             return theme.accent;
         }
         match self.outcome.get(&project.id) {
@@ -1235,12 +1297,10 @@ impl TaskDeck {
 
                 ui.separator();
 
-                let running_here = self
-                    .running
-                    .as_ref()
-                    .map(|r| r.project == project.id)
-                    .unwrap_or(false);
-                let busy_elsewhere = self.running.is_some() && !running_here;
+                // 并行上限还在调度层（P2）：P1 仍是一有任务就锁别的工程。
+                let here = self.job_for(&project.id).map(|job| (job.id, job.started));
+                let running_here = here.is_some();
+                let busy_elsewhere = !self.jobs.is_empty() && !running_here;
                 let report = self.env.get(&project.id).cloned();
 
                 let actions = model::actions_for(&project);
@@ -1305,18 +1365,14 @@ impl TaskDeck {
 
                 ui.spacer();
 
-                if running_here {
-                    let elapsed = self
-                        .running
-                        .as_ref()
-                        .map(|r| r.started.elapsed().as_secs())
-                        .unwrap_or(0);
+                if let Some((job_id, started)) = here {
+                    let elapsed = started.elapsed().as_secs();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text(format!("运行中 · {elapsed}s"))
                             .text_color(theme.accent);
                         ui.spacer();
                         if ui.button("中止任务").danger().clicked() {
-                            self.stop_running();
+                            self.stop_job(job_id);
                         }
                     });
                 } else {
@@ -2297,7 +2353,7 @@ impl App for TaskDeck {
             ui.quit();
         }
 
-        if self.running.is_some() {
+        if !self.jobs.is_empty() {
             ui.request_repaint_after(Duration::from_millis(120));
         }
         if self.update_rx.is_some() {
@@ -2393,6 +2449,22 @@ fn name_of_path(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 把一个任务的管道收干：行进 `lines`，返回退出码（还没退出就是 `None`）。
+///
+/// 读到 `Exit` 不能立刻 break：Exit 是 `child.wait()` 那个线程发的，可能先于最后几行到达，
+/// 现在 break 就会把尾巴吃掉。所以见到 Exit 后继续收到管道空为止，再报退出码。
+fn drain_job(job: &Job, lines: &mut Vec<(u64, String)>) -> Option<Option<i32>> {
+    let mut exit = None;
+    loop {
+        match job.rx.try_recv() {
+            Ok(RunEvent::Line(text)) => lines.push((job.id, text)),
+            Ok(RunEvent::Exit(code)) => exit = Some(code),
+            Err(_) => break,
+        }
+    }
+    exit
 }
 
 fn classify(line: &str) -> Tone {
@@ -2592,5 +2664,151 @@ mod tests {
         let container = &deck.projects[0];
         assert!(container.is_container());
         assert!(!deck.env.contains_key(&container.id), "容器不该有环境检测结果");
+    }
+
+    // ---------- 任务（P1：Job 化之后的不变式） ----------
+
+    fn job_on(project: &str, action: TaskAction, rx: Receiver<RunEvent>) -> Job {
+        Job {
+            id: 1,
+            project: project.to_string(),
+            action,
+            pid: 0,
+            started: Instant::now(),
+            rx,
+            stopping: None,
+        }
+    }
+
+    #[test]
+    fn a_single_job_still_gets_the_whole_log_budget() {
+        let mut deck = demo_deck();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::CargoBuildDebug, rx));
+        for i in 0..(LOG_LIMIT - 100) {
+            deck.push_job_log(1, Tone::Normal, format!("line {i}"));
+        }
+
+        // 只有一个任务时预算就是 LOG_LIMIT：和单任务时代保留的行数一致
+        assert_eq!(deck.job_log_budget(), LOG_LIMIT);
+        assert_eq!(deck.logs.len(), LOG_LIMIT - 100, "一行都不该丢");
+    }
+
+    #[test]
+    fn two_jobs_split_the_log_budget_evenly() {
+        let mut deck = demo_deck();
+        let (_tx1, rx1) = std::sync::mpsc::channel();
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx1));
+        let mut second = job_on("d:\\repo\\bridge\\androidapp", TaskAction::GradleDebug, rx2);
+        second.id = 2;
+        deck.jobs.push(second);
+
+        for i in 0..(LOG_LIMIT / 2 + 200) {
+            deck.push_job_log(1, Tone::Normal, format!("line {i}"));
+        }
+        deck.push_job_log(2, Tone::Normal, "另一个任务的输出");
+
+        let mine: Vec<&LogLine> = deck.logs.iter().filter(|line| line.job == Some(1)).collect();
+        assert_eq!(mine.len(), LOG_LIMIT / 2, "两个任务各分一半");
+        assert!(
+            mine[0].text.starts_with("line 200"),
+            "超预算时丢最旧的：{}",
+            mine[0].text
+        );
+        assert!(
+            deck.logs.iter().any(|line| line.job == Some(2)),
+            "吵闹的任务不能把另一个的输出挤没"
+        );
+    }
+
+    #[test]
+    fn finishing_a_job_records_the_outcome_and_frees_the_slot() {
+        let mut deck = demo_deck();
+        let (tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::CargoBuildDebug, rx));
+        tx.send(RunEvent::Line("Compiling".to_string())).ok();
+        tx.send(RunEvent::Exit(Some(0))).ok();
+
+        deck.poll();
+
+        assert!(deck.jobs.is_empty(), "跑完就该把运行位空出来");
+        assert_eq!(
+            deck.outcome.get("d:\\repo\\easyhome"),
+            Some(&Outcome::Ok)
+        );
+        assert!(deck.logs.iter().any(|line| line.text.contains("Compiling")));
+        assert!(deck.logs.iter().any(|line| line.text.contains("完成")));
+    }
+
+    #[test]
+    fn a_stopping_job_exits_as_aborted_not_failed() {
+        let mut deck = demo_deck();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut job = job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx);
+        job.stopping = Some(Instant::now());
+        deck.jobs.push(job);
+        // taskkill 之后进程常见退出码非 0，不能算失败
+        tx.send(RunEvent::Exit(Some(1))).ok();
+
+        deck.poll();
+
+        assert!(deck.jobs.is_empty());
+        assert_eq!(
+            deck.outcome.get("d:\\repo\\easyhome"),
+            Some(&Outcome::Aborted)
+        );
+    }
+
+    #[test]
+    fn a_stopping_job_times_out_into_aborted() {
+        let mut deck = demo_deck();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut job = job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx);
+        job.stopping = Instant::now().checked_sub(Duration::from_secs(5));
+        deck.jobs.push(job);
+
+        deck.settle_stopping();
+
+        assert!(deck.jobs.is_empty(), "超时兜底要清掉运行态");
+        assert_eq!(
+            deck.outcome.get("d:\\repo\\easyhome"),
+            Some(&Outcome::Aborted)
+        );
+        assert!(deck.logs.iter().any(|line| line.text.contains("已中止")));
+    }
+
+    #[test]
+    fn drain_keeps_tail_lines_that_land_after_exit() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = job_on("d:\\demo", TaskAction::CargoBuildDebug, rx);
+        tx.send(RunEvent::Line("first".to_string())).ok();
+        tx.send(RunEvent::Exit(Some(0))).ok();
+        // Exit 由另一个线程发出，最后几行可能排在它后面
+        tx.send(RunEvent::Line("tail".to_string())).ok();
+
+        let mut lines = Vec::new();
+        let exit = drain_job(&job, &mut lines);
+
+        assert_eq!(exit, Some(Some(0)));
+        assert_eq!(
+            lines,
+            vec![(1, "first".to_string()), (1, "tail".to_string())],
+            "见到 Exit 也不能把尾巴丢掉"
+        );
+    }
+
+    #[test]
+    fn job_for_matches_only_its_own_project() {
+        let mut deck = demo_deck();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::CargoBuildDebug, rx));
+
+        assert_eq!(deck.job_for("d:\\repo\\easyhome").map(|job| job.id), Some(1));
+        assert!(deck.job_for("d:\\repo\\bridge").is_none());
     }
 }
