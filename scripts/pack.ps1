@@ -79,7 +79,10 @@ try {
     Write-Host "TaskDeck $version" -ForegroundColor Cyan
 
     # 2. 图标产物（缺了就现生成，避免 exe 没图标）
-    if (-not (Test-Path 'assets\app.ico') -or -not (Test-Path 'assets\icon.png')) {
+    #    Release / Debug 各一套：安装包只用 release 那套，但 debug 那套跟着一起生成，
+    #    免得 cargo build 时 build.rs 找不到 app-debug.ico。
+    $iconFiles = 'assets\app.ico', 'assets\icon.png', 'assets\app-debug.ico', 'assets\icon-debug.png'
+    if ($iconFiles | Where-Object { -not (Test-Path $_) }) {
         Write-Host "生成图标产物…" -ForegroundColor DarkGray
         & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'make-icon.ps1')
         if ($LASTEXITCODE -ne 0) { throw "生成图标失败（$LASTEXITCODE）" }

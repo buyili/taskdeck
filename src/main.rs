@@ -24,6 +24,10 @@ use std::path::{Path, PathBuf};
 use cpui::{Appearance, Bitmap, Options};
 
 /// 窗口图标：与 exe 资源用的是同一套产物，见 `scripts/make-icon.ps1`。
+/// Debug 用橙色底那张 `icon-debug.png`，任务栏里跟正式版分得开。
+#[cfg(debug_assertions)]
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon-debug.png");
+#[cfg(not(debug_assertions))]
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// 右键菜单给过来的是路径：本身是目录就用它，是文件就从它所在目录往上找最近的可识别

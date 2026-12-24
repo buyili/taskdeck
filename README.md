@@ -28,15 +28,18 @@ TaskDeck/
 ├── build.rs               把 app.ico 嵌进 exe 资源，并写版本信息
 ├── assets/
 │   ├── icon-source.png    图标源图（透明底，1536×1536）
-│   ├── icon.png           512×512，窗口图标
-│   ├── app.ico            16/24/32/48/64/128/256，exe 与安装包图标
+│   ├── icon.png           512×512，窗口图标（Release）
+│   ├── app.ico            16/24/32/48/64/128/256，exe 与安装包图标（Release）
+│   ├── icon-debug.png     同款图标换橙色底，Debug 窗口图标
+│   ├── app-debug.ico      多尺寸橙色版，Debug 构建的 exe 资源
 │   └── icons/             图标 64×64：android / flutter / dotnet / rust / unknown / folder-closed / folder-open
 ├── docs/
 │   ├── spec.md            功能规格说明书
 │   ├── ui-wireframe.md    界面线框图
 │   ├── state-machine.md   页面状态机
 │   ├── preview.png        README 主界面截图
-│   └── preview-group.png  README 分组行截图
+│   ├── preview-group.png  README 分组行截图
+│   └── preview-build-icons.png  README 的 Release / Debug 图标对比
 ├── .github/
 │   └── workflows/release.yml  打 tag 时构建并发布 Release
 ├── packaging/windows/
@@ -93,9 +96,17 @@ Win11 默认的新式右键菜单不显示这类旧式菜单项，要再点一�
 | --- | --- | --- |
 | 窗口标题 | `TaskDeck <版本> — 任务台` | `TaskDeck <版本> [Debug] — 任务台` |
 | 顶栏标签 | `v<版本> · Release`（灰） | `v<版本> · Debug`（橙） |
+| exe / 窗口图标 | 蓝紫底 `>_` | 橙色底 `>_` |
+| 任务管理器说明 | `TaskDeck 任务台` | `TaskDeck 任务台 (Debug)` |
 | 配置文件 | `%APPDATA%\TaskDeck\config.json` | `%APPDATA%\TaskDeck\config.debug.json` |
 
 两个通道各用各的工程列表，调试时改坏不影响正式那份；更新弹窗在 Debug 下会额外提示这一差异。
+
+图标分两套是为了**任务栏上认得出谁是谁**：装好的正式版和 `cargo run` 起来的调试版同时开着时，标题再清楚也得先切到那个窗口才看得到，图标在任务栏、Alt+Tab、资源管理器里直接就能区分。
+
+![Release / Debug 图标](docs/preview-build-icons.png)
+
+Debug 那张是同一枚图标换了配色（`scripts/make-icon.ps1` 里的 `Get-OrangeVariant`）：按亮度查一张「深橙 `#C2410C` → 亮橙 `#FB923C` → 白」的色表重新上色，原图的明暗关系（左上偏亮、右下偏暗、顶部那道高光）原样保留，白字形和它的抗锯齿边缘不会被染橙，alpha 也不动，圆角和投影都在。`build.rs` 按 Cargo 传进来的 `PROFILE=debug|release` 选 `app-debug.ico` / `app.ico`，`main.rs` 按 `cfg!(debug_assertions)` 选窗口图标。资源管理器右键菜单的图标指向 `taskdeck.exe,0`，所以它也跟着自动分开了。
 
 ## 检查更新
 
@@ -180,7 +191,7 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 | `TaskDeck-<版本>-x64-setup.exe` | NSIS 安装包，装到 `%ProgramFiles%\TaskDeck`，含开始菜单与可选桌面快捷方式 |
 | `*.sha256` | 每个产物的 SHA-256 校验值 |
 
-图标：换掉 `assets/icon-source.png` 后跑 `pwsh -File scripts\make-icon.ps1`，再重新构建即可（`build.rs` 负责把 `app.ico` 嵌进 exe，`src/main.rs` 用 `icon.png` 当窗口图标）。
+图标：换掉 `assets/icon-source.png` 后跑 `pwsh -File scripts\make-icon.ps1`，再重新构建即可（`build.rs` 负责把 `app.ico` / `app-debug.ico` 按 profile 嵌进 exe，`src/main.rs` 用 `icon.png` / `icon-debug.png` 当窗口图标）。这个脚本一次出四份：`icon.png`、`app.ico`、`icon-debug.png`、`app-debug.ico`，Debug 那两份是同一张图换橙色底；安装包和绿色版只用 Release 那套。
 
 安装包静默安装：`TaskDeck-<版本>-x64-setup.exe /S /D=C:\path`；静默卸载：`uninstall.exe /S`。
 卸载不会删除 `%APPDATA%\TaskDeck\config.json`（工程列表属于用户数据）。
@@ -226,7 +237,7 @@ git push origin v0.4.0
 - 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题、常用工作区（`recent_dirs`）、dotnet 位置、同时运行的任务数
 - 快捷键：Ctrl+O 添加工程，F5 重新识别，Ctrl+L 清空控制台（看着某工程时只清它）
 - 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
-- 构建类型区分：标题与顶栏标注 Debug/Release，两套配置文件互不干扰
+- 构建类型区分：标题与顶栏标注 Debug/Release，图标分两套（Debug 是橙色底），两套配置文件互不干扰
 - 版本显示：顶栏常驻 `v<版本> · <通道>`
 - 在线更新：查 GitHub 最新 Release、版本比对；安装版走 setup.exe，便携版下载 zip 后自动替换自己并重启，替换时排除配置文件
 
