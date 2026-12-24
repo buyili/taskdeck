@@ -1,6 +1,6 @@
 //! 主界面：三栏布局、工程状态与任务控制。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Receiver;
@@ -16,6 +16,7 @@ use crate::instance;
 use crate::model::{self, Project, ProjectKind, TaskAction};
 use crate::picker::{self, Picker};
 use crate::runner::{self, RunEvent};
+use crate::schedule::{self, Candidate};
 use crate::shell_menu;
 use crate::store::{self, Saved, SavedProject};
 use crate::update::{self, Release};
@@ -25,6 +26,8 @@ const LOG_LIMIT: usize = 5000;
 /// 单个任务至少保留的行数：总量按活跃任务数均分时的下限，
 /// 防止同时跑 4 个任务时每个只剩一千多行看不见上下文。
 const MIN_JOB_LOG: usize = 600;
+/// 同时跑几个任务。默认 2：两个 Gradle 各带一个守护进程，再多内存先扛不住。
+const DEFAULT_PARALLEL: usize = 2;
 /// 中止后等待退出事件的兜底时长。
 const ABORT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -88,6 +91,10 @@ pub struct TaskDeck {
     logs: Vec<LogLine>,
     /// 正在跑的任务。并行上限由调度层卡（P1 阶段仍为 1），这里只负责装。
     jobs: Vec<Job>,
+    /// 等着上车的任务，先进先出。点按钮时如果满了就排在这里，空出位置自动补位。
+    queue: VecDeque<Candidate>,
+    /// 同时允许跑几个（调度层的容量）。
+    parallel_limit: usize,
     /// 下一个任务的序号。
     next_job_id: u64,
     outcome: HashMap<String, Outcome>,
@@ -232,6 +239,8 @@ impl TaskDeck {
             env: HashMap::new(),
             logs: Vec::new(),
             jobs: Vec::new(),
+            queue: VecDeque::new(),
+            parallel_limit: DEFAULT_PARALLEL,
             next_job_id: 1,
             outcome: HashMap::new(),
             left_width: saved.left_width,
@@ -360,8 +369,7 @@ impl TaskDeck {
         drop.sort_unstable();
         for i in drop.into_iter().rev() {
             let removed = self.projects.remove(i);
-            self.env.remove(&removed.id);
-            self.outcome.remove(&removed.id);
+            self.forget(&removed.id);
             if let Some(job) = self.job_for(&removed.id) {
                 let id = job.id;
                 self.stop_job(id);
@@ -429,8 +437,7 @@ impl TaskDeck {
         drop.sort_unstable();
         for i in drop.into_iter().rev() {
             let removed = self.projects.remove(i);
-            self.env.remove(&removed.id);
-            self.outcome.remove(&removed.id);
+            self.forget(&removed.id);
             if let Some(job) = self.job_for(&removed.id) {
                 let id = job.id;
                 self.stop_job(id);
@@ -566,52 +573,116 @@ impl TaskDeck {
         self.jobs.iter().find(|job| job.project == project)
     }
 
-    fn start(&mut self, action: TaskAction) {
+    /// 工程被移除时清掉它留下的界面状态：环境报告、上次结果、排队中的任务。
+    fn forget(&mut self, project: &str) {
+        self.env.remove(project);
+        self.outcome.remove(project);
+        self.queue.retain(|item| item.project != project);
+    }
+
+    /// 正在跑的任务，交给调度层判断用。
+    fn active_candidates(&self) -> Vec<Candidate> {
+        self.jobs
+            .iter()
+            .map(|job| Candidate::new(job.project.clone(), job.action))
+            .collect()
+    }
+
+    fn queued_candidates(&self) -> Vec<Candidate> {
+        self.queue.iter().cloned().collect()
+    }
+
+    /// 某个工程在队列里的位置（前面还有几个）。
+    fn queue_position(&self, project: &str) -> Option<usize> {
+        self.queue.iter().position(|item| item.project == project)
+    }
+
+    /// 点按钮：校验 → 入队 → 派发。能不能立刻跑由 `schedule` 判定，
+    /// 跑不上就留在队列里，等前面的任务收口时自动补位。
+    fn request(&mut self, action: TaskAction) {
         let Some(index) = self.selected else { return };
         let Some(project) = self.projects.get(index) else {
             return;
         };
-        // 上限仍为 1：调度层（队列、车道）在 P2 接手，这里只挡住超额启动。
-        if !self.jobs.is_empty() {
-            self.status_line = "已有任务在运行，先中止或等待完成".to_string();
-            return;
-        }
         if let Some(report) = self.env.get(&project.id) {
             if !report.ready(project, action) {
                 self.status_line = format!("环境不满足：{}", report.warnings(project).join("；"));
                 return;
             }
         }
-        let invocation = model::invocation_with(project, action, self.dotnet_path.as_deref());
-        let command = invocation.display();
-        let cwd = project.build_root.clone();
-        let id = project.id.clone();
-        match runner::start(&invocation.program, &invocation.args, &cwd) {
-            Ok((pid, rx)) => {
-                let job = self.next_job_id;
-                self.next_job_id += 1;
-                self.push_job_log(job, Tone::Cmd, format!("> {command}"));
-                self.push_job_log(
-                    job,
-                    Tone::Normal,
-                    format!("工作目录 {}", cwd.display()),
+        let candidate = Candidate::new(project.id.clone(), action);
+        if !schedule::accepts(
+            &self.active_candidates(),
+            &self.queued_candidates(),
+            &candidate,
+        ) {
+            self.status_line = format!("{} 已在运行或排队中", action.label());
+            return;
+        }
+        self.queue.push_back(candidate.clone());
+        self.dispatch();
+        // 派发没轮到它（容量满 / 工程在忙 / 设备占着），说明在排队
+        if let Some(ahead) = self.queue_position(&candidate.project) {
+            self.status_line = if ahead == 0 {
+                format!("{} 已排队，下一个就轮到", action.label())
+            } else {
+                format!("{} 已排队，前面还有 {} 个任务", action.label(), ahead)
+            };
+        }
+    }
+
+    /// 从队列里尽量多地上车，直到容量或车道不允许。
+    fn dispatch(&mut self) {
+        loop {
+            let active = self.active_candidates();
+            let queued = self.queued_candidates();
+            let Some(at) = schedule::pick(&active, &queued, self.parallel_limit) else {
+                break;
+            };
+            let Some(candidate) = self.queue.remove(at) else {
+                break;
+            };
+            if let Err(error) = self.spawn_job(&candidate) {
+                self.push_log(
+                    Tone::Err,
+                    format!("无法启动 {}：{error}", candidate.action.label()),
                 );
-                self.jobs.push(Job {
-                    id: job,
-                    project: id,
-                    action,
-                    pid,
-                    started: Instant::now(),
-                    rx,
-                    stopping: None,
-                });
-                self.status_line = format!("{} 已启动", action.label());
-            }
-            Err(error) => {
-                self.push_log(Tone::Err, format!("无法启动进程：{error}"));
-                self.status_line = "启动失败".to_string();
+                self.status_line = format!("{} 启动失败", candidate.action.label());
             }
         }
+    }
+
+    /// 真正起进程。失败只报错不回队：环境问题重试也是同样的结果。
+    fn spawn_job(&mut self, candidate: &Candidate) -> Result<(), String> {
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.id == candidate.project)
+            .cloned()
+        else {
+            return Err("工程已不在列表中".to_string());
+        };
+        let invocation = model::invocation_with(&project, candidate.action, self.dotnet_path.as_deref());
+        let command = invocation.display();
+        let cwd = project.build_root.clone();
+        let (pid, rx) = runner::start(&invocation.program, &invocation.args, &cwd)
+            .map_err(|error| error.to_string())?;
+
+        let job = self.next_job_id;
+        self.next_job_id += 1;
+        self.push_job_log(job, Tone::Cmd, format!("> {command}"));
+        self.push_job_log(job, Tone::Normal, format!("工作目录 {}", cwd.display()));
+        self.jobs.push(Job {
+            id: job,
+            project: candidate.project.clone(),
+            action: candidate.action,
+            pid,
+            started: Instant::now(),
+            rx,
+            stopping: None,
+        });
+        self.status_line = format!("{} 已启动", candidate.action.label());
+        Ok(())
     }
 
     /// 在资源管理器里打开某处产物目录；目录还没生成时退到最近的已存在上级。
@@ -666,6 +737,7 @@ impl TaskDeck {
             })
             .map(|job| job.id)
             .collect();
+        let settled = !expired.is_empty();
         for id in expired {
             let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
                 continue;
@@ -675,6 +747,9 @@ impl TaskDeck {
             self.push_job_log(id, Tone::Warn, text.clone());
             self.status_line = text;
             self.outcome.insert(job.project, Outcome::Aborted);
+        }
+        if settled {
+            self.dispatch();
         }
     }
 
@@ -692,7 +767,7 @@ impl TaskDeck {
 
     fn begin_download(&mut self, asset: update::Asset) {
         // 自更新会覆盖 exe 并退出进程，跑任务时绝对不能动手（并行后要等所有任务）
-        if !self.jobs.is_empty() {
+        if !self.jobs.is_empty() || !self.queue.is_empty() {
             self.status_line = "有任务正在执行，等它结束再更新".to_string();
             return;
         }
@@ -804,11 +879,32 @@ impl TaskDeck {
         }
         for (job, text) in lines {
             let tone = classify(&text);
+            // 并行时把来源标在行首：两路 gradle 的输出交错，不标就分不清谁是谁
+            let text = match self.job_prefix(job) {
+                Some(prefix) => format!("{prefix}{text}"),
+                None => text,
+            };
             self.push_job_log(job, tone, text);
         }
         for (job, code) in exits {
             self.finish_job(job, code);
         }
+    }
+
+    /// 并行时给输出行加个短名前缀；只有一个任务时不加，保持原来的输出样子。
+    fn job_prefix(&self, id: u64) -> Option<String> {
+        if self.jobs.len() < 2 {
+            return None;
+        }
+        let job = self.jobs.iter().find(|job| job.id == id)?;
+        let name = self
+            .projects
+            .iter()
+            .find(|project| project.id == job.project)
+            .map(|project| project.display_name.clone())
+            .unwrap_or_else(|| "?".to_string());
+        let short: String = name.chars().take(8).collect();
+        Some(format!("[{short}] "))
     }
 
     /// 收口一条任务：定结果、写摘要、记工程状态。
@@ -841,6 +937,8 @@ impl TaskDeck {
         self.push_job_log(id, tone, text.clone());
         self.status_line = text;
         self.outcome.insert(job.project, outcome);
+        // 空出一个位置，从队列里补下一个
+        self.dispatch();
     }
 
     // ---------- UI ----------
@@ -904,6 +1002,22 @@ impl TaskDeck {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("工程").text_sm().text_color(theme.muted_foreground);
                     ui.spacer();
+                    // 并行容量就写在标题行：几个在跑、几个在等，一眼看到
+                    if !self.jobs.is_empty() || !self.queue.is_empty() {
+                        let tone = if self.jobs.len() >= self.parallel_limit {
+                            theme.accent
+                        } else {
+                            theme.muted_foreground
+                        };
+                        ui.text(format!(
+                            "运行 {}/{} · 排队 {}",
+                            self.jobs.len(),
+                            self.parallel_limit,
+                            self.queue.len()
+                        ))
+                        .text_sm()
+                        .text_color(tone);
+                    }
                     if ui.button("刷新").small().clicked() {
                         self.refresh_all();
                         self.status_line = "已重新识别全部工程".to_string();
@@ -1297,10 +1411,11 @@ impl TaskDeck {
 
                 ui.separator();
 
-                // 并行上限还在调度层（P2）：P1 仍是一有任务就锁别的工程。
+                // 只禁用「这个工程自己在跑」的任务：别的工程在跑不再连带拉灰，
+                // 满了也只是排队，由调度层决定什么时候上车。
                 let here = self.job_for(&project.id).map(|job| (job.id, job.started));
                 let running_here = here.is_some();
-                let busy_elsewhere = !self.jobs.is_empty() && !running_here;
+                let waiting = self.queue_position(&project.id);
                 let report = self.env.get(&project.id).cloned();
 
                 let actions = model::actions_for(&project);
@@ -1319,23 +1434,32 @@ impl TaskDeck {
                                 .as_ref()
                                 .map(|report| report.ready(&project, *action))
                                 .unwrap_or(false);
-                            let disabled = !ready || running_here || busy_elsewhere;
+                            let disabled = !ready || running_here;
                             let invocation =
                                 model::invocation_with(&project, *action, self.dotnet_path.as_deref());
                             // 桌面目标还要 VS 的 C++ 工具链，环境检测里没查这一项，
                             // 就在按钮上先说清楚，免得点了才发现构建不了。
-                            let tooltip = if *action == model::TaskAction::FlutterWindows {
+                            let mut tooltip = if *action == model::TaskAction::FlutterWindows {
                                 format!("{}（需要 Visual Studio 的 C++ 桌面开发工作负载）", invocation.display())
                             } else {
                                 invocation.display()
                             };
+                            // 位置满了不是不能点，是点了排队——在按钮提示里说清楚
+                            if running_here {
+                                tooltip.push_str("（该工程的任务正在运行）");
+                            } else if self.jobs.len() >= self.parallel_limit {
+                                tooltip.push_str(&format!(
+                                    "（同时运行已满 {} 个，点击会排队）",
+                                    self.parallel_limit
+                                ));
+                            }
                             if ui
                                 .button(action.label())
                                 .disabled(disabled)
                                 .tooltip(tooltip)
                                 .clicked()
                             {
-                                self.start(*action);
+                                self.request(*action);
                             }
                         }
                     });
@@ -1373,6 +1497,21 @@ impl TaskDeck {
                         ui.spacer();
                         if ui.button("中止任务").danger().clicked() {
                             self.stop_job(job_id);
+                        }
+                    });
+                } else if let Some(ahead) = waiting {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(if ahead == 0 {
+                            "排队中 · 下一个就轮到".to_string()
+                        } else {
+                            format!("排队中 · 前面还有 {ahead} 个任务")
+                        })
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                        ui.spacer();
+                        if ui.button("取消排队").small().clicked() {
+                            self.queue.retain(|item| item.project != project.id);
+                            self.status_line = "已取消排队".to_string();
                         }
                     });
                 } else {
@@ -2353,7 +2492,7 @@ impl App for TaskDeck {
             ui.quit();
         }
 
-        if !self.jobs.is_empty() {
+        if !self.jobs.is_empty() || !self.queue.is_empty() {
             ui.request_repaint_after(Duration::from_millis(120));
         }
         if self.update_rx.is_some() {
@@ -2810,5 +2949,82 @@ mod tests {
 
         assert_eq!(deck.job_for("d:\\repo\\easyhome").map(|job| job.id), Some(1));
         assert!(deck.job_for("d:\\repo\\bridge").is_none());
+    }
+
+    // ---------- 调度（P2：队列与车道） ----------
+
+    /// 摆两条假任务占满容量，不真起进程。
+    fn fill_the_deck(deck: &mut TaskDeck) {
+        let (_tx1, rx1) = std::sync::mpsc::channel();
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx1));
+        let mut second = job_on("d:\\repo\\bridge", TaskAction::GradleDebug, rx2);
+        second.id = 2;
+        deck.jobs.push(second);
+    }
+
+    #[test]
+    fn a_full_deck_queues_instead_of_refusing() {
+        let mut deck = demo_deck();
+        fill_the_deck(&mut deck);
+        // 选中 bridge\androidapp（下标 1），它在跑的是父目录那条假任务，不同工程
+        deck.selected = Some(1);
+
+        deck.request(TaskAction::GradleDebug);
+
+        assert_eq!(deck.queue.len(), 1, "满了应该排队，而不是被拒绝");
+        assert_eq!(deck.jobs.len(), 2, "排队不上进程");
+        assert!(deck.status_line.contains("已排队"), "{}", deck.status_line);
+    }
+
+    #[test]
+    fn the_same_task_is_not_queued_twice() {
+        let mut deck = demo_deck();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx));
+        deck.selected = demo_index(&deck, "d:\\repo\\easyhome");
+
+        deck.request(TaskAction::GradleDebug);
+
+        assert!(deck.queue.is_empty(), "已在跑的同名任务不该再排一份");
+        assert!(deck.status_line.contains("已在运行或排队中"));
+    }
+
+    #[test]
+    fn removing_a_project_drops_its_queued_tasks() {
+        let mut deck = demo_deck();
+        deck.queue
+            .push_back(Candidate::new("d:\\repo\\easyhome", TaskAction::GradleDebug));
+        deck.queue
+            .push_back(Candidate::new("d:\\repo\\bridge", TaskAction::GradleDebug));
+
+        deck.forget("d:\\repo\\easyhome");
+
+        assert_eq!(deck.queue.len(), 1);
+        assert_eq!(deck.queue[0].project, "d:\\repo\\bridge");
+    }
+
+    #[test]
+    fn only_concurrent_output_gets_a_prefix() {
+        let mut deck = demo_deck();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx));
+        assert_eq!(deck.job_prefix(1), None, "单个任务保持原样输出");
+
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        let mut second = job_on("d:\\repo\\bridge", TaskAction::GradleDebug, rx2);
+        second.id = 2;
+        deck.jobs.push(second);
+
+        assert_eq!(deck.job_prefix(1), Some("[easyhome] ".to_string()));
+        assert_eq!(deck.job_prefix(2), Some("[bridge] ".to_string()));
+        assert_eq!(deck.job_prefix(9), None, "认不出的任务不加前缀");
+    }
+
+    fn demo_index(deck: &TaskDeck, id: &str) -> Option<usize> {
+        deck.projects.iter().position(|project| project.id == id)
     }
 }

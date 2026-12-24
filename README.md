@@ -54,6 +54,7 @@ TaskDeck/
     ├── detector.rs  工程识别（特征文件 + 模块扫描 + 子目录下探 + 多候选归组）
     ├── env.rs       环境检测（wrapper / java / flutter / adb / SDK / dotnet / cargo）
     ├── runner.rs    子进程启动、输出回传、进程树中止
+    ├── schedule.rs  并发调度：容量上限、工程互斥、设备车道、队列补位
     ├── shell_menu.rs 资源管理器右键菜单「用 TaskDeck 打开」的注册与移除
     ├── instance.rs  单实例：右键菜单再开一个目录时转发给已在跑的窗口
     ├── store.rs     配置持久化

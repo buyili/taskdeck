@@ -3,7 +3,10 @@
 ## 核心约束
 
 - 单个工程：同一时刻最多一个任务在运行。
-- 不同工程：允许并行运行。
+- 不同工程：允许并行运行，默认上限 2 个。
+- 超过上限或该工程已有任务在跑：点击不拒绝，进队列（先进先出），行上显示排队位次；
+  任一任务收口后自动从队首补位，队首被挡住时跳过它先跑后面的。
+- 需要设备的任务（安装 / 运行）走同一条车道，同一时刻只跑一个。
 - 全局状态只用于统计与提示，不跨工程锁死按钮。
 
 ## 状态定义
@@ -25,6 +28,7 @@
 | P_EnvWarn | 已选中，识别成功，依赖缺失 |
 | P_IdentifyFail | 已选中，无法识别 |
 | P_Running | 该工程正在执行任务 |
+| P_Queued | 已排进队列，等空位或等本工程前一个任务收口 |
 | P_Success | 上次任务成功 |
 | P_Failed | 上次任务失败 |
 | P_Aborted | 上次任务被用户中止 |
@@ -92,11 +96,14 @@
 | P_Checking | 识别完成但依赖缺失 | P_EnvWarn | 渲染按钮组并置灰 |
 | P_Checking | 识别失败 | P_IdentifyFail | 显示失败原因 |
 | P_Ready | E_ClickTask | P_Running | 启动子进程，输出首行写命令行 |
+| P_Ready | E_ClickTask（容量已满 / 本工程在忙） | P_Queued | 入队，行上显示排队位次 |
 | P_EnvWarn | E_ClickTask（可用按钮） | P_Running | 同上 |
 | P_EnvWarn | E_ClickTask（禁用按钮） | 不变 | 无响应 |
+| P_Queued | 空出位置且车道允许 | P_Running | 从队列补位，记开始时间 |
+| P_Queued | E_CancelQueue | P_Ready | 从队列摘掉，恢复按钮 |
 | P_Running | E_ProcessExitOk | P_Success | 记录耗时，解析产物 |
 | P_Running | E_ProcessExitErr | P_Failed | 定位首个错误行 |
-| P_Running | E_StopConfirmed | P_Aborted | 终止进程树 |
+| P_Running | E_StopConfirmed | P_Aborted | 终止该任务的进程树，其它任务不受影响 |
 | P_Success / P_Failed / P_Aborted | E_ClickTask | P_Running | 清除上次结果标记 |
 | 任意 | E_RefreshProject | P_Checking | 重新识别 |
 | 任意 | E_RemoveProject | （移除） | 若运行中先中止再移除 |
