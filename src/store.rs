@@ -1,10 +1,12 @@
 //! 配置持久化：默认 `%APPDATA%\TaskDeck\config.json`。
-//! Debug 构建写 `config.debug.json`，调试期间的工程列表不会污染正式版配置。
+//! Debug 与 Release 共用同一份：调试时加的工程，正式版打开就能看到。
+//! 早期 Debug 构建写的 `config.debug.json` 不再写，只在读不到主配置时兜底读一次。
 //!
-//! exe 同目录放了 `.portable` 的绿色版，把配置放在 exe 旁边（真·绿色软件）；
+//! exe 同目录（或其上图两级）放 `.portable` 的绿色版，把配置放在标记所在目录
+//! （真·绿色软件）；`target\debug` 与 `target\release` 因此在工程根共用一份。
 //! 更新替换文件时 `update.rs` 的脚本会排除这些 `config*.json`，配置不会被覆盖。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -111,12 +113,19 @@ pub fn dir() -> PathBuf {
     base.join("TaskDeck")
 }
 
+/// 读配置文本：先读共用的 `config.json`，没有就兜底读早期 Debug 那份。
+/// 只读不写，第一次保存自然会落到 `config.json`，老数据不会凭空消失。
+fn read_saved(folder: &Path) -> Option<String> {
+    std::fs::read_to_string(folder.join(version::config_file()))
+        .or_else(|_| std::fs::read_to_string(folder.join(version::LEGACY_DEBUG_CONFIG)))
+        .ok()
+}
+
 pub fn load() -> Saved {
-    let path = dir().join(version::config_file());
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Saved::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+    match read_saved(&dir()) {
+        Some(text) => serde_json::from_str(&text).unwrap_or_default(),
+        None => Saved::default(),
+    }
 }
 
 pub fn save(saved: &Saved) {
@@ -181,5 +190,46 @@ mod tests {
         .expect("旧配置要能读");
         assert!(saved.projects[0].run_target.is_none());
         assert!(!saved.query_flutter_devices);
+    }
+
+    #[test]
+    fn legacy_debug_config_is_read_when_main_config_is_missing() {
+        // 共用配置后，早期 Debug 那份不能凭空消失：读不到 config.json 就兜底读它
+        let folder = temp_dir("store-legacy");
+        std::fs::write(
+            folder.join(version::LEGACY_DEBUG_CONFIG),
+            r#"{"projects":[{"path":"D:\\old","name":"old"}]}"#,
+        )
+        .expect("写旧配置");
+        let text = read_saved(&folder).expect("兜底要能读到");
+        let saved: Saved = serde_json::from_str(&text).expect("旧配置要能解析");
+        assert_eq!(saved.projects[0].path, r"D:\old");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn main_config_wins_over_legacy_one() {
+        let folder = temp_dir("store-both");
+        std::fs::write(
+            folder.join(version::LEGACY_DEBUG_CONFIG),
+            r#"{"projects":[{"path":"D:\\old","name":"old"}]}"#,
+        )
+        .expect("写旧配置");
+        std::fs::write(
+            folder.join(version::config_file()),
+            r#"{"projects":[{"path":"D:\\new","name":"new"}]}"#,
+        )
+        .expect("写主配置");
+        let text = read_saved(&folder).expect("要能读到主配置");
+        let saved: Saved = serde_json::from_str(&text).expect("主配置要能解析");
+        assert_eq!(saved.projects[0].path, r"D:\new");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("taskdeck-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
     }
 }

@@ -255,7 +255,7 @@ tab 上带执行状态：运行中显示已运行秒数、排队显示位次（`
 
 ## 8 数据与持久化
 
-Windows 存放于 `%APPDATA%\TaskDeck\`：`config.json`（窗口与分栏尺寸、最近选中工程、主题、dotnet 位置、同时运行的任务数、运行目标、运行方式）、`projects.json`（工程列表）、`logs\`（任务日志）。程序不在工程目录内写任何文件；控制台窗口用的临时批处理与抄写日志写在 `%TEMP%\TaskDeck\runs\`，启动时清空。
+Windows 存放于 `%APPDATA%\TaskDeck\`：`config.json`（工程列表、窗口与分栏尺寸、最近选中工程、主题、dotnet 位置、同时运行的任务数、运行目标、运行方式）、`logs\`（任务日志）。Debug 与 Release **共用这一份**，早期 Debug 写的 `config.debug.json` 只在主配置缺失时兜底读一次。exe 同目录或其上两级有 `.portable` 标记时，配置改放标记所在目录（`target\debug` 与 `target\release` 因此在工程根共用一份）。程序不在工程目录内写任何文件；控制台窗口用的临时批处理与抄写日志写在 `%TEMP%\TaskDeck\runs\`，启动时清空。
 
 工程记录字段：id、path、displayName、type、module、modules、lastScanAt。移除工程只删除记录，不删除磁盘文件。
 

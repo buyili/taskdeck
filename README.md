@@ -98,9 +98,9 @@ Win11 默认的新式右键菜单不显示这类旧式菜单项，要再点一�
 | 顶栏标签 | `v<版本> · Release`（灰） | `v<版本> · Debug`（橙） |
 | exe / 窗口图标 | 蓝紫底 `>_` | 橙色底 `>_` |
 | 任务管理器说明 | `TaskDeck 任务台` | `TaskDeck 任务台 (Debug)` |
-| 配置文件 | `%APPDATA%\TaskDeck\config.json` | `%APPDATA%\TaskDeck\config.debug.json` |
+| 配置文件 | `%APPDATA%\TaskDeck\config.json`（**两个通道共用一份**） | 同左 |
 
-两个通道各用各的工程列表，调试时改坏不影响正式那份；更新弹窗在 Debug 下会额外提示这一差异。
+两个通道共用同一份工程列表：调试时加的工程，切回正式版就能看到，不用来回搬。区分构建只靠标题、图标和标签；端口也仍各占一个，两份可以同时开。更新弹窗在 Debug 下会额外提示这一点。
 
 图标分两套是为了**任务栏上认得出谁是谁**：装好的正式版和 `cargo run` 起来的调试版同时开着时，标题再清楚也得先切到那个窗口才看得到，图标在任务栏、Alt+Tab、资源管理器里直接就能区分。
 
@@ -131,13 +131,15 @@ Debug 那张是同一枚图标换了配色（`scripts/make-icon.ps1` 里的 `Get
 
 ### 让绿色版把配置放在自己旁边
 
-默认两条通道都用 `%APPDATA%\TaskDeck`。想让绿色版真正“绿色”（配置跟着 exe 走，可放 U 盘），在 exe 同目录放一个空的 `.portable` 文件即可：
+默认两个通道都用 `%APPDATA%\TaskDeck`。想让绿色版真正“绿色”（配置跟着 exe 走，可放 U 盘），在 exe 同目录放一个空的 `.portable` 文件即可：
 
 ```powershell
 New-Item -ItemType File .\taskdeck.exe的目录\.portable
 ```
 
-此时配置文件变成 exe 同目录的 `config.json`，更新替换时脚本会跳过它，工程列表不会因为更新被重置。
+此时配置文件变成标记所在目录的 `config.json`，更新替换时脚本会跳过它，工程列表不会因为更新被重置。
+
+标记还支持放在 exe 的**上两级目录**里，这是为了让 Debug 和 Release 在源码树里共用一份配置：`target\debug\taskdeck.exe` 与 `target\release\taskdeck.exe` 都是工程根的下两级，只要在工程根放一个 `.portable`，两个构建就都读写工程根下的 `config.json`。
 
 更新源可用环境变量临时覆盖，便于本地联调：
 

@@ -666,7 +666,7 @@ fn integration_page(ui: &mut Ui<'_>, actions: &mut Vec<Action>, snapshot: &Snaps
     labeled(ui, "配置文件", &snapshot.config_file.display().to_string());
     hint(
         ui,
-        "Debug 构建写 config.debug.json，正式版写 config.json；便携版放在 exe 旁边",
+        "Debug 与 Release 共用一份配置；便携版放在 .portable 标记所在目录（exe 同目录或其上两级）",
         Level::Info,
     );
     if ui.button("打开配置目录").small().clicked() {

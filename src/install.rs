@@ -42,10 +42,10 @@ pub fn exe_dir() -> Option<PathBuf> {
         .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
-/// 是否有 `.portable` 标记。
+/// 是否有 `.portable` 标记（exe 同目录或其上图两级都算，见 `config_beside_exe`）。
 pub fn has_marker() -> bool {
     exe_dir()
-        .map(|dir| dir.join(MARKER).is_file())
+        .map(|dir| marker_dir_upwards(&dir, PORTABLE_SEARCH_UP).is_some())
         .unwrap_or(false)
 }
 
@@ -106,15 +106,31 @@ fn same_path(left: &Path, right: &Path) -> bool {
     norm(left) == norm(right)
 }
 
-/// 配置是否该跟着 exe 走：只有显式放了 `.portable` 才这样，
-/// 否则沿用 `%APPDATA%\TaskDeck`（保持与旧版本一致，不动用户已有数据）。
-pub fn config_beside_exe() -> Option<PathBuf> {
-    if has_marker() {
-        exe_dir()
-    } else {
-        None
+/// 从 `exe` 目录往上找 `.portable`，最多看 `levels` 层上级（含 exe 目录本身），
+/// 返回标记所在目录。
+fn marker_dir_upwards(exe: &Path, levels: usize) -> Option<PathBuf> {
+    let mut current = Some(exe);
+    for _ in 0..=levels {
+        let dir = current?;
+        if dir.join(MARKER).is_file() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
     }
+    None
 }
+
+/// 配置该放在哪：exe 同目录或上面两级目录里有 `.portable`，就放到标记所在目录。
+///
+/// 往上找是为了 Debug 与 Release 共用同一份配置：`target\debug\taskdeck.exe`
+/// 与 `target\release\taskdeck.exe` 都是工程根的下两级，在工程根放一个
+/// `.portable`，两个构建就都写工程根下的 `config.json`。
+pub fn config_beside_exe() -> Option<PathBuf> {
+    exe_dir().and_then(|dir| marker_dir_upwards(&dir, PORTABLE_SEARCH_UP))
+}
+
+/// 向上找标记的层数：exe 目录 → 父目录 → 祖父目录。
+const PORTABLE_SEARCH_UP: usize = 2;
 
 /// 目标目录能不能被写：绿色版可能被放在 Program Files 之类无权限的位置。
 pub fn writable(dir: &Path) -> bool {
@@ -179,5 +195,34 @@ mod tests {
     fn no_registry_is_portable() {
         let current = PathBuf::from(r"D:\Tools\TaskDeck");
         assert_eq!(classify(false, None, Some(&current)), Mode::Portable);
+    }
+
+    #[test]
+    fn marker_in_parent_dir_is_found() {
+        // target\debug 与 target\release 都是工程根的下两级：标记放工程根即可共用配置
+        let root = temp_dir("marker-parent");
+        let exe = root.join("target").join("debug");
+        std::fs::create_dir_all(&exe).expect("建目录");
+        std::fs::write(root.join(MARKER), b"").expect("写标记");
+        assert_eq!(marker_dir_upwards(&exe, PORTABLE_SEARCH_UP), Some(root.clone()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn marker_too_far_up_is_ignored() {
+        // 再往上（第三级上级）就不算，避免误认别人目录里的标记
+        let root = temp_dir("marker-far");
+        let exe = root.join("a").join("b").join("c").join("d");
+        std::fs::create_dir_all(&exe).expect("建目录");
+        std::fs::write(root.join(MARKER), b"").expect("写标记");
+        assert_eq!(marker_dir_upwards(&exe, PORTABLE_SEARCH_UP), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("taskdeck-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
     }
 }

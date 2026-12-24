@@ -2179,7 +2179,7 @@ impl TaskDeck {
                 });
                 if version::IS_DEBUG {
                     let hint = format!(
-                        "这是调试构建：更新会装成正式版，调试期间的工程列表留在 config.debug.json（{}）",
+                        "这是调试构建：更新会装成正式版，工程列表与正式版共用（{}）",
                         store::dir().join(version::config_file()).display()
                     );
                     ui.text(hint).text_sm().text_color(theme.warning);

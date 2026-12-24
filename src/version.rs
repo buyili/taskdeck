@@ -23,11 +23,12 @@ pub fn title() -> String {
     }
 }
 
-/// 配置文件名字。Debug 构建单独一份，测试不会污染正式配置。
+/// 配置文件名字。Debug 与 Release 共用同一份：调试时加进来的工程，
+/// 正式版打开就能看到，不用来回搬。区分构建只靠标题、图标和标签。
 pub fn config_file() -> &'static str {
-    if IS_DEBUG {
-        "config.debug.json"
-    } else {
-        "config.json"
-    }
+    "config.json"
 }
+
+/// 早期 Debug 构建写的那份配置。现在不写了，只在读不到 `config.json` 时
+/// 兜底读一次，免得老调试数据凭空消失。
+pub const LEGACY_DEBUG_CONFIG: &str = "config.debug.json";
