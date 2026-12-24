@@ -12,6 +12,7 @@ mod model;
 mod picker;
 mod runner;
 mod schedule;
+mod settings;
 mod shell_menu;
 mod store;
 mod update;

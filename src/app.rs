@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, IconName, Shortcut, Style, Ui};
 
 use crate::detector;
-use crate::env::{self, EnvReport};
+use crate::env::EnvReport;
 use crate::icons::KindIcons;
 use crate::install;
 use crate::instance;
@@ -17,6 +17,7 @@ use crate::model::{self, Project, ProjectKind, TaskAction};
 use crate::picker::{self, Picker};
 use crate::runner::{self, RunEvent};
 use crate::schedule::{self, Candidate};
+use crate::settings::{self, clamp_parallel, DEFAULT_PARALLEL};
 use crate::shell_menu;
 use crate::store::{self, Saved, SavedProject};
 use crate::update::{self, Release};
@@ -26,15 +27,6 @@ const LOG_LIMIT: usize = 5000;
 /// 单个任务至少保留的行数：总量按活跃任务数均分时的下限，
 /// 防止同时跑 4 个任务时每个只剩一千多行看不见上下文。
 const MIN_JOB_LOG: usize = 600;
-/// 同时跑几个任务。默认 2：两个 Gradle 各带一个守护进程，再多内存先扛不住。
-const DEFAULT_PARALLEL: usize = 2;
-/// 设置页能选的上限范围。
-const MAX_PARALLEL: usize = 4;
-
-/// 并行上限收进 1–4：配置被手改成 0 或 99 也不至于让调度卡死或放羊。
-fn clamp_parallel(value: usize) -> usize {
-    value.clamp(1, MAX_PARALLEL)
-}
 /// 中止后等待退出事件的兜底时长。
 const ABORT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -135,8 +127,8 @@ pub struct TaskDeck {
     /// 手动指定的 `dotnet.exe`；None 表示按 PATH 查找。
     dotnet_path: Option<PathBuf>,
     settings_open: bool,
-    /// 打开设置时扫一遍机器上的 dotnet，列表存下来给界面用。
-    dotnet_candidates: Vec<env::DotnetCandidate>,
+    /// 设置弹窗：分类、只读快照与就地提示。
+    settings: settings::State,
     /// 工程类型图标，只在启动时解码一次。
     icons: KindIcons,
     /// 左栏里折叠起来的目录 id（容器行）。
@@ -145,8 +137,6 @@ pub struct TaskDeck {
     incoming: Receiver<PathBuf>,
     /// 界面唤醒器已经交给 `instance`，之后来路径会主动跑一帧。
     waker_attached: bool,
-    /// 资源管理器右键菜单的注册状态，启动时查一次（查一次要起一个 reg.exe）。
-    menu_state: shell_menu::State,
     /// 「修改显示名」对话框。
     rename_open: bool,
     rename_name: String,
@@ -280,12 +270,11 @@ impl TaskDeck {
             quitting: false,
             dotnet_path: saved.dotnet_path.as_deref().map(PathBuf::from),
             settings_open: false,
-            dotnet_candidates: Vec::new(),
+            settings: settings::State::new(),
             icons: KindIcons::load(),
             collapsed: HashSet::new(),
             incoming,
             waker_attached: false,
-            menu_state: shell_menu::status(),
             rename_open: false,
             rename_name: String::new(),
             rename_index: None,
@@ -2014,291 +2003,175 @@ impl TaskDeck {
         }
     }
 
-    /// 设置：目前只有 dotnet 位置一项。
+    /// 设置弹窗：界面在 `settings.rs`，这里只负责取快照、执行动作。
     fn settings_dialog(&mut self, ui: &mut Ui<'_>) {
         if !ui.is_dialog_open("settings") {
             return;
         }
-        let theme = ui.theme();
-        let (resolved, sdk) = env::probe_dotnet(self.dotnet_path.as_deref());
-        let mut close = false;
-        let mut pick = false;
-        let mut reset = false;
-        let mut rescan = false;
-        let mut choose: Option<PathBuf> = None;
-        let mut install_menu = false;
-        let mut remove_menu = false;
+        // 运行中的任务数每帧同步一次：并行上限那句提示要跟着任务走
+        self.settings.snapshot.running = self.jobs.len();
+        let actions = settings::view(ui, &mut self.settings);
+        self.apply_settings(ui, actions);
+    }
 
-        let _ = ui.dialog("settings").title("设置").children(|ui| {
-            ui.column().w(460.0).gap(9).children(|ui| {
-                ui.text("dotnet 位置").text_sm().text_color(theme.muted_foreground);
-                match &self.dotnet_path {
-                    Some(path) => ui.text(path.display().to_string()).text_sm(),
-                    None => ui.text("跟随 PATH 自动查找").text_sm(),
-                };
-                match &resolved {
-                    Some(path) => ui
-                        .text(format!("实际使用 {}", path.display()))
-                        .text_sm()
-                        .text_color(theme.muted_foreground),
-                    None => ui
-                        .text("没有找到 dotnet.exe，C# 工程无法构建")
-                        .text_sm()
-                        .text_color(theme.danger),
-                };
-                match &sdk {
-                    Some(dir) => ui
-                        .text(format!("SDK 已就绪：{}", dir.display()))
-                        .text_sm()
-                        .text_color(theme.muted_foreground),
-                    None => ui
-                        .text("缺少 SDK（只有运行时）：dotnet build 无法执行")
-                        .text_sm()
-                        .text_color(theme.warning),
-                };
+    /// 设置页只读快照：磁盘与注册表查询都发生在这唯一一次 capture 里，
+    /// 弹窗打开期间不再逐帧 `probe_dotnet`。
+    fn settings_snapshot(&self) -> settings::Snapshot {
+        settings::Snapshot::capture(
+            self.dotnet_path.as_deref(),
+            self.dark,
+            self.parallel_limit,
+            self.jobs.len(),
+        )
+    }
 
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text(format!("检测到的 dotnet（{}）", self.dotnet_candidates.len()))
-                        .text_sm()
-                        .text_color(theme.muted_foreground);
-                    ui.spacer();
-                    if ui.button("重新扫描").small().clicked() {
-                        rescan = true;
-                    }
-                });
+    /// 手动指定 / 改回自动：写配置 → 重算所有工程的环境 → 刷新设置页快照。
+    fn set_dotnet(&mut self, path: Option<PathBuf>) {
+        let text = match &path {
+            Some(path) => format!("dotnet 已设为 {}", path.display()),
+            None => "dotnet 改回按 PATH 查找".to_string(),
+        };
+        self.dotnet_path = path;
+        self.persist();
+        self.refresh_all_env();
+        self.settings
+            .snapshot
+            .refresh_dotnet(self.dotnet_path.as_deref());
+        self.settings.notify(settings::Level::Info, text);
+    }
 
-                if self.dotnet_candidates.is_empty() {
-                    ui.text("PATH 和常见安装目录里都没有 dotnet.exe")
-                        .text_sm()
-                        .text_color(theme.danger);
+    /// 装 / 更新 / 移除资源管理器右键菜单：全写在 HKCU，不需要管理员。
+    fn apply_shell_menu(&mut self, install: bool) {
+        let result = if install {
+            shell_menu::install()
+        } else {
+            shell_menu::uninstall()
+        };
+        match result {
+            Ok(()) => {
+                self.settings.snapshot.refresh_menu();
+                if !install {
+                    self.settings.notify(settings::Level::Ok, "已移除右键菜单");
+                } else if self.settings.snapshot.menu_state.installed() {
+                    self.settings.notify(
+                        settings::Level::Ok,
+                        "右键菜单已注册：右键文件、文件夹或文件夹空白处即可",
+                    );
+                } else {
+                    self.settings.notify(
+                        settings::Level::Warn,
+                        "注册表写完了，但没读回菜单项，可能被安全软件拦了",
+                    );
                 }
-                for candidate in &self.dotnet_candidates {
-                    let current = resolved.as_deref() == Some(candidate.exe.as_path());
-                    let background = if current {
-                        theme.background.mix(theme.accent, 0.14)
-                    } else {
-                        theme.background
+            }
+            Err(error) => {
+                let text = if install {
+                    format!("注册右键菜单失败：{error}")
+                } else {
+                    format!("移除右键菜单失败：{error}")
+                };
+                self.settings.notify(settings::Level::Err, text);
+            }
+        }
+    }
+
+    /// 设置页的动作在这里落地：写配置、刷环境、动注册表。
+    fn apply_settings(&mut self, ui: &mut Ui<'_>, actions: Vec<settings::Action>) {
+        use settings::{Action, Level};
+        for action in actions {
+            match action {
+                Action::Rescan => {
+                    self.settings.rescan(self.settings_snapshot());
+                    let count = self.settings.snapshot.candidates.len();
+                    self.settings
+                        .notify(Level::Info, format!("已扫描到 {count} 个 dotnet"));
+                }
+                Action::PickDotnet => {
+                    ui.show_file_dialog(
+                        "dotnet",
+                        FileDialog::open_file()
+                            .filter("dotnet", &["exe"])
+                            .title("选择 dotnet.exe"),
+                    );
+                }
+                Action::UseDotnet(path) => self.set_dotnet(Some(path)),
+                Action::ClearDotnet => self.set_dotnet(None),
+                Action::SetParallel(n) => {
+                    self.parallel_limit = clamp_parallel(n);
+                    self.persist();
+                    // 上限调高时，排队的任务立刻有机会上车
+                    self.dispatch();
+                    self.settings.snapshot.parallel = self.parallel_limit;
+                    self.settings.snapshot.running = self.jobs.len();
+                    self.settings.notify(
+                        Level::Info,
+                        format!("同时运行上限改为 {}", self.parallel_limit),
+                    );
+                }
+                Action::SetTheme(value) => {
+                    self.dark = value;
+                    self.persist();
+                    self.settings.snapshot.theme = value;
+                    let label = match value {
+                        Some(true) => "深色",
+                        Some(false) => "浅色",
+                        None => "跟随系统",
                     };
-                    let sdk_color = if candidate.has_sdk() {
-                        theme.muted_foreground
-                    } else {
-                        theme.warning
-                    };
-                    let sdk_label = candidate.sdk_label();
-                    let source = candidate.source;
-                    let exe = candidate.exe.clone();
-                    let (_, response) = ui
-                        .container(
-                            Style::column()
-                                .w_fill()
-                                .p(6)
-                                .gap(3)
-                                .rounded(6)
-                                .bg(background),
-                        )
-                        .hover(|style| style.bg(theme.muted))
-                        .children_with_response(|ui| {
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.text(source).text_sm().text_color(theme.muted_foreground);
-                                ui.spacer();
-                                ui.text(sdk_label.clone()).text_sm().text_color(sdk_color);
-                                if current {
-                                    ui.text("当前").text_sm().text_color(theme.accent);
-                                }
-                            });
-                            ui.text(exe.display().to_string())
-                                .text_sm()
-                                .truncate()
-                                .text_color(theme.foreground);
-                        });
-                    if response.clicked() {
-                        choose = Some(exe);
+                    self.settings.notify(Level::Info, format!("主题改为 {label}"));
+                }
+                Action::InstallMenu => self.apply_shell_menu(true),
+                Action::RemoveMenu => self.apply_shell_menu(false),
+                Action::CopyRegistryPath => {
+                    let paths = shell_menu::current()
+                        .scopes()
+                        .into_iter()
+                        .map(|(path, _)| path)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.copy_text(paths);
+                    self.settings
+                        .notify(Level::Ok, "三处注册表路径已复制");
+                }
+                Action::OpenConfigDir => match reveal_dir(&store::dir()) {
+                    Ok(path) => self
+                        .settings
+                        .notify(Level::Ok, format!("已打开 {}", path.display())),
+                    Err(error) => self.settings.notify(Level::Err, error),
+                },
+                Action::CheckUpdate => {
+                    // 两个弹窗不叠着开：先关设置，下一帧由 `dialogs` 打开更新窗口
+                    ui.close_dialog("settings");
+                    self.update_open = true;
+                    self.begin_check();
+                }
+                Action::ResetDefaults => {
+                    // 「恢复默认」按当前分类展开成具体动作，再走一遍同一套落地逻辑
+                    let nested = settings::reset_actions(self.settings.tab());
+                    if !nested.is_empty() {
+                        self.settings.notify(Level::Info, "已恢复默认");
+                        self.apply_settings(ui, nested);
                     }
                 }
-
-                ui.separator();
-                // 并行任务数：1 最稳，2 是默认，3–4 要看内存（每个 Gradle 各带一个守护进程）
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text("同时运行的任务")
-                        .text_sm()
-                        .text_color(theme.muted_foreground);
-                    ui.spacer();
-                    for n in 1..=MAX_PARALLEL {
-                        let active = self.parallel_limit == n;
-                        let button = ui.button(n.to_string()).small();
-                        let button = if active {
-                            button.primary()
-                        } else {
-                            button.outline()
-                        };
-                        if button.clicked() {
-                            self.parallel_limit = n;
-                            self.persist();
-                            self.status_line = format!("同时运行上限改为 {n}");
-                            // 上限调高时排队的任务立刻有机会上车
-                            self.dispatch();
-                        }
+                Action::Close => {
+                    // 关窗后把最后一条结果留在主窗口状态栏，别让刚才发生了什么彻底消失
+                    if let Some(text) = self.settings.take_summary() {
+                        self.status_line = text;
                     }
-                });
-                if self.jobs.len() > self.parallel_limit {
-                    ui.text(format!(
-                        "{} 个任务正在跑，调小不打断它们，收口后按新上限补位",
-                        self.jobs.len()
-                    ))
-                    .text_sm()
-                    .text_color(theme.warning);
+                    ui.close_dialog("settings");
                 }
-
-                ui.separator();
-                // 资源管理器右键菜单：注册 / 更新 / 移除，注册表写在 HKCU，不需要管理员
-                ui.text("资源管理器右键菜单")
-                    .text_sm()
-                    .text_color(theme.muted_foreground);
-                let exe = shell_menu::exe_path();
-                let stale = self.menu_state.stale(&exe);
-                let menu = shell_menu::current();
-                ui.text(format!("菜单项「{}」", menu.label))
-                    .text_sm()
-                    .text_color(theme.foreground);
-                ui.text(format!("构建 {} · 注册表键名 {}", menu.mode, menu.key))
-                    .text_sm()
-                    .selectable()
-                    .text_color(theme.foreground);
-                match &self.menu_state {
-                    shell_menu::State::Missing => {
-                        ui.text("未注册，右键时看不到 TaskDeck")
-                            .text_sm()
-                            .text_color(theme.muted_foreground);
-                    }
-                    shell_menu::State::Installed { path } => {
-                        let (text, color) = if stale {
-                            ("已注册，但指向别的 exe，建议更新", theme.warning)
-                        } else {
-                            (
-                                "已注册：右键文件、文件夹或文件夹空白处可用，文件取它所在的工程目录",
-                                theme.muted_foreground,
-                            )
-                        };
-                        ui.text(text).text_sm().text_color(color);
-                        if let Some(path) = path {
-                            ui.text(path.clone())
-                                .text_sm()
-                                .selectable()
-                                .text_color(theme.foreground);
-                        }
-                    }
-                }
-                ui.text("注册表位置：HKCU\\Software\\Classes\\")
-                    .text_sm()
-                    .text_color(theme.muted_foreground);
-                for (label, key) in menu.entries() {
-                    // 三种名字 2~3 个字，补一个全角空格让路径左边对齐
-                    let pad = if label.chars().count() < 3 { "　" } else { "" };
-                    ui.text(format!("{label}{pad}　{key}"))
-                        .text_sm()
-                        .selectable()
-                        .text_color(theme.muted_foreground);
-                }
-                ui.row().w_fill().gap(8).children(|ui| {
-                    if !self.menu_state.installed() {
-                        if ui.button("安装到右键菜单").small().primary().clicked() {
-                            install_menu = true;
-                        }
-                    } else {
-                        let label = if stale { "更新菜单项" } else { "重新注册" };
-                        if ui.button(label).small().clicked() {
-                            install_menu = true;
-                        }
-                        if ui.button("移除").small().danger().clicked() {
-                            remove_menu = true;
-                        }
-                    }
-                });
-
-                ui.row().w_fill().gap(8).children(|ui| {
-                    if ui.button("选 dotnet.exe…").small().primary().clicked() {
-                        pick = true;
-                    }
-                    if ui
-                        .button("自动查找")
-                        .small()
-                        .disabled(self.dotnet_path.is_none())
-                        .clicked()
-                    {
-                        reset = true;
-                    }
-                    ui.spacer();
-                    if ui.button("关闭").small().clicked() {
-                        close = true;
-                    }
-                });
-            });
-        });
-
-        if rescan {
-            self.dotnet_candidates = env::dotnet_candidates();
-            self.status_line = format!("已扫描到 {} 个 dotnet", self.dotnet_candidates.len());
+            }
         }
-        if let Some(path) = choose {
-            self.dotnet_path = Some(path.clone());
-            self.persist();
-            self.refresh_all_env();
-            self.status_line = format!("dotnet 已设为 {}", path.display());
-        }
-        if pick {
-            ui.show_file_dialog(
-                "dotnet",
-                FileDialog::open_file()
-                    .filter("dotnet", &["exe"])
-                    .title("选择 dotnet.exe"),
-            );
-        }
+
+        // 文件选择器的回执：点过「选择…」之后才会来，每帧查一次是安全的
         if let Some(FileDialogOutcome::Chosen(paths)) = ui.file_dialog_outcome("dotnet") {
             if let Some(path) = paths.first() {
                 if path.is_file() {
-                    self.dotnet_path = Some(path.clone());
-                    self.status_line = format!("dotnet 已设为 {}", path.display());
+                    self.set_dotnet(Some(path.clone()));
                 } else {
-                    self.status_line = format!("不是有效文件：{}", path.display());
-                }
-                self.persist();
-                self.refresh_all_env();
-            }
-        }
-        if reset {
-            self.dotnet_path = None;
-            self.persist();
-            self.refresh_all_env();
-            self.status_line = "dotnet 改回按 PATH 查找".to_string();
-        }
-        if install_menu {
-            match shell_menu::install() {
-                Ok(()) => {
-                    self.menu_state = shell_menu::status();
-                    self.status_line = if self.menu_state.installed() {
-                        "右键菜单已注册：右键文件、文件夹或文件夹空白处即可".to_string()
-                    } else {
-                        "注册表写完了，但没读回菜单项，可能被安全软件拦了".to_string()
-                    };
-                }
-                Err(error) => {
-                    self.status_line = format!("注册右键菜单失败：{error}");
+                    self.settings
+                        .notify(Level::Err, format!("不是有效文件：{}", path.display()));
                 }
             }
-        }
-        if remove_menu {
-            match shell_menu::uninstall() {
-                Ok(()) => {
-                    self.menu_state = shell_menu::status();
-                    self.status_line = "已移除右键菜单".to_string();
-                }
-                Err(error) => {
-                    self.status_line = format!("移除右键菜单失败：{error}");
-                }
-            }
-        }
-        if close {
-            ui.close_dialog("settings");
         }
     }
 
@@ -2365,9 +2238,9 @@ impl TaskDeck {
         }
         if self.settings_open {
             self.settings_open = false;
-            self.dotnet_candidates = env::dotnet_candidates();
-            // 设置里有右键菜单状态，打开时重查一次（可能刚从外部改动过）
-            self.menu_state = shell_menu::status();
+            // 打开时取一次快照：dotnet、工具链、注册表状态都在这一次查完
+            let snapshot = self.settings_snapshot();
+            self.settings.open(snapshot);
             ui.open_dialog("settings");
         }
         if self.rename_open {
@@ -3450,7 +3323,7 @@ mod tests {
     #[test]
     fn parallel_limit_comes_from_the_config_and_is_clamped() {
         assert_eq!(clamp_parallel(0), 1);
-        assert_eq!(clamp_parallel(9), MAX_PARALLEL);
+        assert_eq!(clamp_parallel(9), crate::settings::MAX_PARALLEL);
 
         let saved = Saved {
             max_parallel: 3,

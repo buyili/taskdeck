@@ -101,6 +101,16 @@ impl EnvReport {
     }
 }
 
+/// 不绑定某个工程的工具查找：设置页的工具链表用。
+/// 只走 PATH（和 `cargo` 的那条兜底），不碰 `local.properties` 这类工程内的配置。
+pub fn tool(name: &str) -> Option<PathBuf> {
+    if name == "cargo" {
+        which("cargo").or_else(cargo_fallback)
+    } else {
+        which(name)
+    }
+}
+
 /// rustup 默认把 cargo 装在 `%USERPROFILE%\.cargo\bin`（或 `CARGO_HOME\bin`）。
 /// PATH 没刷新时，从资源管理器启动的 GUI 进程找不到它，这里补一条兜底。
 fn cargo_fallback() -> Option<PathBuf> {
