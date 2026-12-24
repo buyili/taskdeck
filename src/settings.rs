@@ -93,6 +93,8 @@ pub struct Snapshot {
     pub parallel: usize,
     /// 选中 Flutter 工程时自动查一次 `flutter devices`。
     pub query_devices: bool,
+    /// 「运行」类动作是否放独立终端窗口里跑。
+    pub run_in_terminal: bool,
     /// 正在跑的任务数，用来提示「调小不打断它们」。
     pub running: usize,
 }
@@ -119,6 +121,7 @@ impl Snapshot {
             theme: None,
             parallel: DEFAULT_PARALLEL,
             query_devices: false,
+            run_in_terminal: true,
             running: 0,
         }
     }
@@ -129,6 +132,7 @@ impl Snapshot {
         theme: Option<bool>,
         parallel: usize,
         query_devices: bool,
+        run_in_terminal: bool,
         running: usize,
     ) -> Self {
         let (dotnet_used, dotnet_sdk) = env::probe_dotnet(dotnet_override);
@@ -158,6 +162,7 @@ impl Snapshot {
             theme,
             parallel,
             query_devices,
+            run_in_terminal,
             running,
         }
     }
@@ -197,6 +202,8 @@ pub enum Action {
     SetTheme(Option<bool>),
     /// 选中 Flutter 工程时是否自动 `flutter devices`。
     SetQueryDevices(bool),
+    /// 「运行」类动作是否放独立终端窗口里跑。
+    SetRunInTerminal(bool),
     /// 安装 / 更新走同一条路：`shell_menu::install` 本身是幂等的。
     InstallMenu,
     RemoveMenu,
@@ -215,6 +222,7 @@ pub fn reset_actions(tab: Tab) -> Vec<Action> {
             Action::ClearDotnet,
             Action::SetParallel(DEFAULT_PARALLEL),
             Action::SetQueryDevices(false),
+            Action::SetRunInTerminal(true),
         ],
         Tab::Appearance => vec![Action::SetTheme(None)],
         Tab::Integration | Tab::About => Vec::new(),
@@ -506,6 +514,21 @@ fn env_page(ui: &mut Ui<'_>, actions: &mut Vec<Action>, snapshot: &Snapshot) {
         "关掉也能在工程详情里点「刷新设备」按需查；查询最多等 15 秒，失败不影响手动选目标",
         Level::Info,
     );
+
+    ui.separator();
+    heading(ui, "运行方式");
+    let mut terminal = snapshot.run_in_terminal;
+    if ui
+        .switch(&mut terminal, "「运行」开独立终端窗口（可按键交互）")
+        .changed()
+    {
+        actions.push(Action::SetRunInTerminal(terminal));
+    }
+    hint(
+        ui,
+        "flutter run 的 r 热重载、q 退出要靠键盘，只有独立窗口里有；输出同时抄一份进下面的输出面板。构建类动作仍在面板里跑",
+        Level::Info,
+    );
 }
 
 fn candidate_row(
@@ -724,7 +747,8 @@ mod tests {
             vec![
                 Action::ClearDotnet,
                 Action::SetParallel(DEFAULT_PARALLEL),
-                Action::SetQueryDevices(false)
+                Action::SetQueryDevices(false),
+                Action::SetRunInTerminal(true)
             ]
         );
         assert_eq!(reset_actions(Tab::Appearance), vec![Action::SetTheme(None)]);

@@ -430,6 +430,13 @@ impl TaskAction {
                 | TaskAction::FlutterRun
         )
     }
+
+    /// 会常驻、要按键交互的动作：放独立控制台窗口里跑（`flutter run` 按 r 热重载、q 退出）。
+    ///
+    /// 判据直接用分组：以后再加「运行」类动作自动跟着走，不用回来补一行。
+    pub fn wants_terminal(self) -> bool {
+        self.group() == "运行"
+    }
 }
 
 const ANDROID_ACTIONS: &[TaskAction] = &[
@@ -672,6 +679,42 @@ impl Invocation {
         }
         out
     }
+
+    /// 在独立控制台窗口里执行的那一行。
+    ///
+    /// 窗口本身已经是 `cmd` 开的批处理，所以原来的 `cmd /c` 要剥掉，
+    /// 否则会套成 `cmd /c cmd /c …`；其余参数照原样拼回去。
+    pub fn console_command(&self) -> String {
+        let tokens: Vec<String> = if self.program.eq_ignore_ascii_case("cmd")
+            && self
+                .args
+                .first()
+                .map(|first| first.eq_ignore_ascii_case("/c"))
+                .unwrap_or(false)
+        {
+            self.args[1..].to_vec()
+        } else {
+            let mut all = vec![self.program.clone()];
+            all.extend(self.args.iter().cloned());
+            all
+        };
+        quote_join(&tokens)
+    }
+}
+
+/// 按含空格加引号的规则拼一行命令。批处理入口里 `&`、`|` 这类字符不进参数，不用额外转义。
+fn quote_join(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|token| {
+            if token.contains(' ') {
+                format!("\"{token}\"")
+            } else {
+                token.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 把动作翻译成命令。Windows 上批处理入口统一走 `cmd /c`。
@@ -1119,6 +1162,34 @@ mod tests {
         android.run_target = None;
         let command = invocation_with(&android, TaskAction::FlutterRun, None).display();
         assert!(command.ends_with(" run"), "{command}");
+    }
+
+    /// 会常驻的动作开独立终端窗口，构建类动作留在面板里。
+    #[test]
+    fn only_run_actions_want_a_terminal() {
+        assert!(TaskAction::FlutterRun.wants_terminal());
+        assert!(TaskAction::CargoRun.wants_terminal());
+        assert!(!TaskAction::GradleDebug.wants_terminal());
+        assert!(!TaskAction::FlutterApk.wants_terminal());
+        assert!(!TaskAction::CargoBuildRelease.wants_terminal());
+    }
+
+    /// 控制台窗口里跑的那一行要剥掉 `cmd /c`，否则会套成 `cmd /c cmd /c …`。
+    #[test]
+    fn console_command_drops_the_outer_cmd_wrapper() {
+        let windows = flutter_with(FlutterPlatforms {
+            windows: true,
+            ..Default::default()
+        });
+        let invocation = invocation_with(&windows, TaskAction::FlutterRun, None);
+        assert_eq!(invocation.console_command(), "flutter.bat run -d windows");
+
+        // 不是 cmd 包起来的（cargo / dotnet）原样拼回去，含空格的参数补引号
+        let plain = Invocation {
+            program: "cargo".to_string(),
+            args: vec!["run".to_string(), "--bin".to_string(), "my app".to_string()],
+        };
+        assert_eq!(plain.console_command(), "cargo run --bin \"my app\"");
     }
 
     #[test]

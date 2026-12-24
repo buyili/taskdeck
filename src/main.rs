@@ -108,7 +108,27 @@ mod tests {
     }
 }
 
+/// 启动参数里有 `--tee <日志>` 就返回那个路径。
+///
+/// 这是给独立控制台窗口里的管道用的抄写员（见 `runner::start_console`）：
+/// 自己就是 exe，不额外依赖别的工具，编码也不会被二次转码。
+fn tee_target() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg.to_string_lossy() == "--tee" {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
 fn main() -> Result<(), cpui::Error> {
+    // 抄写员模式：把 stdin 抄进日志和屏幕，然后就退出，不开窗口也不碰单实例
+    if let Some(log) = tee_target() {
+        let _ = runner::tee(&log);
+        return Ok(());
+    }
+
     let dirs = launch_dirs();
 
     // 已经有一个窗口在跑就把目录转过去，本进程直接退出（和 ADBTools 一样的单实例）。

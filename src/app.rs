@@ -164,6 +164,8 @@ pub struct TaskDeck {
     devices_note: String,
     /// 选中 Flutter 工程时是否自动查一次设备；默认关，设置页可开。
     query_devices: bool,
+    /// 「运行」类动作用独立控制台窗口跑（能按 r 热重载、q 退出）；默认开。
+    run_in_terminal: bool,
     /// 已经自动查过的工程 id：切来切去不重复起 Flutter 进程。
     auto_queried: Option<String>,
 }
@@ -318,8 +320,11 @@ impl TaskDeck {
             devices: Vec::new(),
             devices_note: String::new(),
             query_devices: saved.query_flutter_devices,
+            run_in_terminal: saved.run_in_terminal,
             auto_queried: None,
         };
+        // 上一轮的控制台窗口已经随程序退出关掉了，抄写留下的脚本和日志可以清掉
+        runner::clean_work(&run_work_dir());
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
             let pin = record.pin_root.as_deref().map(PathBuf::from);
@@ -554,6 +559,7 @@ impl TaskDeck {
                 .collect(),
             max_parallel: self.parallel_limit as u32,
             query_flutter_devices: self.query_devices,
+            run_in_terminal: self.run_in_terminal,
         };
         store::save(&saved);
     }
@@ -741,14 +747,33 @@ impl TaskDeck {
         let invocation = model::invocation_with(&project, candidate.action, self.dotnet_path.as_deref());
         let command = invocation.display();
         let cwd = project.build_root.clone();
-        let (pid, rx) = runner::start(&invocation.program, &invocation.args, &cwd)
-            .map_err(|error| error.to_string())?;
-
         let job = self.next_job_id;
+        // 会常驻、要按键的动作放独立控制台窗口里跑：窗口里按 r 能热重载、q 退出，
+        // 输出经 --tee 抄一份进日志，再由后台线程喂回下面这块面板。
+        let terminal = self.run_in_terminal && candidate.action.wants_terminal();
+        let outcome = if terminal {
+            let work = run_work_dir().join(format!("job-{job}"));
+            runner::start_console(&invocation.console_command(), &cwd, &work)
+        } else {
+            runner::start(&invocation.program, &invocation.args, &cwd)
+        };
+        let (pid, rx) = outcome.map_err(|error| error.to_string())?;
+
         self.next_job_id += 1;
+        // 面板被拖得很矮就抬起来一点：日志进来了总得看得见
+        if self.console_height < 200.0 {
+            self.console_height = 260.0;
+        }
         self.project_labels
             .insert(project.id.clone(), short_name(&project.display_name));
         self.push_job_log(&project.id, Tone::Cmd, format!("> {command}"));
+        if terminal {
+            self.push_job_log(
+                &project.id,
+                Tone::Normal,
+                "已在新终端窗口里跑：那边可以按 r 热重载、q 退出，输出同时抄到这里",
+            );
+        }
         self.push_job_log(&project.id, Tone::Normal, format!("工作目录 {}", cwd.display()));
         self.jobs.push(Job {
             id: job,
@@ -2328,6 +2353,7 @@ impl TaskDeck {
             self.dark,
             self.parallel_limit,
             self.query_devices,
+            self.run_in_terminal,
             self.jobs.len(),
         )
     }
@@ -2436,6 +2462,17 @@ impl TaskDeck {
                         "选中 Flutter 工程时自动查询设备"
                     } else {
                         "不再自动查询设备，「刷新设备」仍可手动查"
+                    };
+                    self.settings.notify(Level::Info, text);
+                }
+                Action::SetRunInTerminal(value) => {
+                    self.run_in_terminal = value;
+                    self.persist();
+                    self.settings.snapshot.run_in_terminal = value;
+                    let text = if value {
+                        "「运行」会开独立终端窗口，输出同时抄到面板"
+                    } else {
+                        "「运行」改回面板里直接跑（不能按 r 热重载）"
                     };
                     self.settings.notify(Level::Info, text);
                 }
@@ -2977,6 +3014,11 @@ impl App for TaskDeck {
             ui.request_repaint_after(Duration::from_millis(200));
         }
     }
+}
+
+/// 控制台窗口抄写用的工作目录：批处理脚本和日志都放这儿，启动时整目录清一次。
+fn run_work_dir() -> PathBuf {
+    std::env::temp_dir().join("TaskDeck").join("runs")
 }
 
 /// 从 `path` 往上找第一个真实存在的目录。

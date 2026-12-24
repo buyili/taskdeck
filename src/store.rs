@@ -55,6 +55,10 @@ pub struct Saved {
     /// 查询要起一个 Flutter 进程，不该在用户没要求时反复跑。
     #[serde(default)]
     pub query_flutter_devices: bool,
+    /// 「运行」类动作是否放独立终端窗口里跑（能按 r 热重载、q 退出）。默认开：
+    /// 缺字段的旧配置按开读，这才是人们点「运行」期待的样子。
+    #[serde(default = "default_run_in_terminal")]
+    pub run_in_terminal: bool,
 }
 
 fn version() -> u32 {
@@ -73,6 +77,10 @@ fn default_console() -> f32 {
     260.0
 }
 
+fn default_run_in_terminal() -> bool {
+    true
+}
+
 impl Default for Saved {
     fn default() -> Self {
         Saved {
@@ -86,6 +94,7 @@ impl Default for Saved {
             recent_dirs: Vec::new(),
             max_parallel: default_parallel(),
             query_flutter_devices: false,
+            run_in_terminal: default_run_in_terminal(),
         }
     }
 }
@@ -153,6 +162,14 @@ mod tests {
         let back: Saved = serde_json::from_str(&text).expect("反序列化");
         assert!(back.query_flutter_devices);
         assert_eq!(back.projects[0].run_target.as_deref(), Some("windows"));
+    }
+
+    #[test]
+    fn run_terminal_switch_defaults_to_on_for_old_configs() {
+        // 旧配置里没有这个字段，点「运行」应该照开终端窗口
+        let saved: Saved = serde_json::from_str(r#"{"projects":[]}"#).expect("旧配置要能读");
+        assert!(saved.run_in_terminal);
+        assert!(Saved::default().run_in_terminal);
     }
 
     #[test]
