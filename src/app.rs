@@ -28,6 +28,13 @@ const LOG_LIMIT: usize = 5000;
 const MIN_JOB_LOG: usize = 600;
 /// 同时跑几个任务。默认 2：两个 Gradle 各带一个守护进程，再多内存先扛不住。
 const DEFAULT_PARALLEL: usize = 2;
+/// 设置页能选的上限范围。
+const MAX_PARALLEL: usize = 4;
+
+/// 并行上限收进 1–4：配置被手改成 0 或 99 也不至于让调度卡死或放羊。
+fn clamp_parallel(value: usize) -> usize {
+    value.clamp(1, MAX_PARALLEL)
+}
 /// 中止后等待退出事件的兜底时长。
 const ABORT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -244,7 +251,10 @@ impl TaskDeck {
             logs: Vec::new(),
             jobs: Vec::new(),
             queue: VecDeque::new(),
-            parallel_limit: DEFAULT_PARALLEL,
+            parallel_limit: match saved.max_parallel {
+                0 => DEFAULT_PARALLEL,
+                value => clamp_parallel(value as usize),
+            },
             job_names: HashMap::new(),
             log_filter: None,
             next_job_id: 1,
@@ -499,6 +509,7 @@ impl TaskDeck {
                 .iter()
                 .map(|dir| dir.display().to_string())
                 .collect(),
+            max_parallel: self.parallel_limit as u32,
         };
         store::save(&saved);
     }
@@ -1992,6 +2003,39 @@ impl TaskDeck {
                 }
 
                 ui.separator();
+                // 并行任务数：1 最稳，2 是默认，3–4 要看内存（每个 Gradle 各带一个守护进程）
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("同时运行的任务")
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                    ui.spacer();
+                    for n in 1..=MAX_PARALLEL {
+                        let active = self.parallel_limit == n;
+                        let button = ui.button(n.to_string()).small();
+                        let button = if active {
+                            button.primary()
+                        } else {
+                            button.outline()
+                        };
+                        if button.clicked() {
+                            self.parallel_limit = n;
+                            self.persist();
+                            self.status_line = format!("同时运行上限改为 {n}");
+                            // 上限调高时排队的任务立刻有机会上车
+                            self.dispatch();
+                        }
+                    }
+                });
+                if self.jobs.len() > self.parallel_limit {
+                    ui.text(format!(
+                        "{} 个任务正在跑，调小不打断它们，收口后按新上限补位",
+                        self.jobs.len()
+                    ))
+                    .text_sm()
+                    .text_color(theme.warning);
+                }
+
+                ui.separator();
                 // 资源管理器右键菜单：注册 / 更新 / 移除，注册表写在 HKCU，不需要管理员
                 ui.text("资源管理器右键菜单")
                     .text_sm()
@@ -3207,6 +3251,27 @@ mod tests {
 
     fn demo_index(deck: &TaskDeck, id: &str) -> Option<usize> {
         deck.projects.iter().position(|project| project.id == id)
+    }
+
+    #[test]
+    fn parallel_limit_comes_from_the_config_and_is_clamped() {
+        assert_eq!(clamp_parallel(0), 1);
+        assert_eq!(clamp_parallel(9), MAX_PARALLEL);
+
+        let saved = Saved {
+            max_parallel: 3,
+            ..Saved::default()
+        };
+        let deck = TaskDeck::new(saved, Vec::new(), crate::instance::idle());
+        assert_eq!(deck.parallel_limit, 3, "配置里的上限要读进来");
+
+        // 0 表示没配过（或旧配置），回到默认
+        let saved = Saved {
+            max_parallel: 0,
+            ..Saved::default()
+        };
+        let deck = TaskDeck::new(saved, Vec::new(), crate::instance::idle());
+        assert_eq!(deck.parallel_limit, DEFAULT_PARALLEL);
     }
 
     /// 端到端：两个临时工程各跑一个 1 秒的假 gradlew，验证它们真的同时在跑。

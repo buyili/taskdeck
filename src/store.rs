@@ -44,10 +44,17 @@ pub struct Saved {
     /// 常用工作区：目录选择器顶部那些一键跳转的目录，最近的排前面。
     #[serde(default)]
     pub recent_dirs: Vec<String>,
+    /// 同时跑几个任务（设置页可调 1–4）。缺字段的旧配置按 2 读。
+    #[serde(default = "default_parallel")]
+    pub max_parallel: u32,
 }
 
 fn version() -> u32 {
     1
+}
+
+fn default_parallel() -> u32 {
+    2
 }
 
 fn default_left() -> f32 {
@@ -69,6 +76,7 @@ impl Default for Saved {
             dark: None,
             dotnet_path: None,
             recent_dirs: Vec::new(),
+            max_parallel: default_parallel(),
         }
     }
 }
@@ -98,5 +106,26 @@ pub fn save(saved: &Saved) {
     let _ = std::fs::create_dir_all(&folder);
     if let Ok(text) = serde_json::to_string_pretty(saved) {
         let _ = std::fs::write(folder.join(version::config_file()), text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_without_the_parallel_field_reads_as_two() {
+        // 旧配置没有 max_parallel，不能让整个配置解析失败退回默认值
+        let saved: Saved = serde_json::from_str(r#"{"projects":[]}"#).expect("旧配置要能读");
+        assert_eq!(saved.max_parallel, 2);
+    }
+
+    #[test]
+    fn parallel_limit_round_trips() {
+        let mut saved = Saved::default();
+        saved.max_parallel = 3;
+        let text = serde_json::to_string(&saved).expect("序列化");
+        let back: Saved = serde_json::from_str(&text).expect("反序列化");
+        assert_eq!(back.max_parallel, 3);
     }
 }
