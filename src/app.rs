@@ -71,8 +71,10 @@ enum Tone {
 struct LogLine {
     tone: Tone,
     text: String,
-    /// 这行属于哪个任务；`None` 是界面自己说的话（版本、错误提示等）。
-    job: Option<u64>,
+    /// 这行属于哪个工程；`None` 是界面自己说的话（版本、错误提示等）。
+    ///
+    /// 记工程而不是任务：控制台按工程分栏看，同一个工程连跑三次也该落在同一格里。
+    project: Option<String>,
 }
 
 /// 一次任务执行：一个子进程 + 一条输出通道。
@@ -102,10 +104,11 @@ pub struct TaskDeck {
     queue: VecDeque<Candidate>,
     /// 同时允许跑几个（调度层的容量）。
     parallel_limit: usize,
-    /// 任务号的短名（工程显示名截断），任务收口后仍留着给控制台的 tab 用。
-    job_names: HashMap<u64, String>,
-    /// 控制台正在看哪个任务的输出；`None` 是「全部」。
-    log_filter: Option<u64>,
+    /// 工程的短名（显示名截断），工程移除后仍留着给控制台的 tab 和行前缀用。
+    project_labels: HashMap<String, String>,
+    /// 控制台正在看哪个工程的输出；`None` 是「全部」。
+    /// 点左栏工程、点动作按钮都会跟过去，切到哪个工程就看哪个的输出。
+    log_filter: Option<String>,
     /// 下一个任务的序号。
     next_job_id: u64,
     outcome: HashMap<String, Outcome>,
@@ -255,7 +258,7 @@ impl TaskDeck {
                 0 => DEFAULT_PARALLEL,
                 value => clamp_parallel(value as usize),
             },
-            job_names: HashMap::new(),
+            project_labels: HashMap::new(),
             log_filter: None,
             next_job_id: 1,
             outcome: HashMap::new(),
@@ -546,36 +549,41 @@ impl TaskDeck {
         self.push_lines(None, [(tone, text.into())]);
     }
 
-    /// 记一条属于某个任务的输出。
-    fn push_job_log(&mut self, job: u64, tone: Tone, text: impl Into<String>) {
-        self.push_lines(Some(job), [(tone, text.into())]);
+    /// 记一条属于某个工程的输出。
+    fn push_job_log(&mut self, project: &str, tone: Tone, text: impl Into<String>) {
+        self.push_lines(Some(project), [(tone, text.into())]);
     }
 
     /// 一批行一次入账，然后统一裁剪：逐行调用裁剪的话，5000 行的扫描会跟着行数跑。
-    fn push_lines(&mut self, job: Option<u64>, lines: impl IntoIterator<Item = (Tone, String)>) {
+    fn push_lines(&mut self, project: Option<&str>, lines: impl IntoIterator<Item = (Tone, String)>) {
         for (tone, text) in lines {
-            self.logs.push(LogLine { tone, text, job });
+            self.logs.push(LogLine {
+                tone,
+                text,
+                project: project.map(str::to_string),
+            });
         }
-        self.trim_logs(job);
+        self.trim_logs(project);
     }
 
-    /// 每个任务能留多少行：总量按活跃任务数均分。
+    /// 每个工程能留多少行：总量按活跃任务数均分。
     /// 只有一个任务时预算正好是 `LOG_LIMIT`，和单任务时代保留的行数一模一样。
-    fn job_log_budget(&self) -> usize {
+    fn log_budget(&self) -> usize {
         let active = self.jobs.len().max(1);
         (LOG_LIMIT / active).max(MIN_JOB_LOG)
     }
 
-    /// 总量封顶 + 单个任务封顶。并行后两者都要有：总量防内存，单任务防挤出。
-    fn trim_logs(&mut self, job: Option<u64>) {
+    /// 总量封顶 + 单个工程封顶。并行后两者都要有：总量防内存，单工程防挤出。
+    fn trim_logs(&mut self, project: Option<&str>) {
         while self.logs.len() > LOG_LIMIT {
             self.logs.remove(0);
         }
-        let Some(job) = job else { return };
-        let budget = self.job_log_budget();
-        let mut count = self.logs.iter().filter(|line| line.job == Some(job)).count();
+        let Some(project) = project else { return };
+        let budget = self.log_budget();
+        let mine = |line: &LogLine| line.project.as_deref() == Some(project);
+        let mut count = self.logs.iter().filter(|line| mine(line)).count();
         while count > budget {
-            let Some(at) = self.logs.iter().position(|line| line.job == Some(job)) else {
+            let Some(at) = self.logs.iter().position(mine) else {
                 break;
             };
             self.logs.remove(at);
@@ -637,6 +645,8 @@ impl TaskDeck {
             return;
         }
         self.queue.push_back(candidate.clone());
+        // 点了哪个工程的动作，控制台就跟到哪个工程：不用再手动去 tab 里找
+        self.log_filter = Some(candidate.project.clone());
         self.dispatch();
         // 派发没轮到它（容量满 / 工程在忙 / 设备占着），说明在排队
         if let Some(ahead) = self.queue_position(&candidate.project) {
@@ -687,10 +697,10 @@ impl TaskDeck {
 
         let job = self.next_job_id;
         self.next_job_id += 1;
-        self.job_names
-            .insert(job, short_name(&project.display_name));
-        self.push_job_log(job, Tone::Cmd, format!("> {command}"));
-        self.push_job_log(job, Tone::Normal, format!("工作目录 {}", cwd.display()));
+        self.project_labels
+            .insert(project.id.clone(), short_name(&project.display_name));
+        self.push_job_log(&project.id, Tone::Cmd, format!("> {command}"));
+        self.push_job_log(&project.id, Tone::Normal, format!("工作目录 {}", cwd.display()));
         self.jobs.push(Job {
             id: job,
             project: candidate.project.clone(),
@@ -739,7 +749,7 @@ impl TaskDeck {
         if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
             job.stopping = Some(Instant::now());
         }
-        self.push_job_log(id, Tone::Warn, format!("已请求中止 {label}"));
+        self.push_job_log(&project, Tone::Warn, format!("已请求中止 {label}"));
         self.status_line = format!("{label} 正在中止");
         self.outcome.insert(project, Outcome::Aborted);
     }
@@ -763,7 +773,7 @@ impl TaskDeck {
             };
             let job = self.jobs.remove(at);
             let text = format!("{} 已中止", job.action.label());
-            self.push_job_log(id, Tone::Warn, text.clone());
+            self.push_job_log(&job.project, Tone::Warn, text.clone());
             self.status_line = text;
             self.outcome.insert(job.project, Outcome::Aborted);
         }
@@ -889,6 +899,11 @@ impl TaskDeck {
 
         // 先把所有任务的管道收干、收进临时表，再统一入账：
         // 边遍历 `jobs` 边改 `logs` 会和借用检查打架，并行之后更绕不开。
+        let owners: HashMap<u64, String> = self
+            .jobs
+            .iter()
+            .map(|job| (job.id, job.project.clone()))
+            .collect();
         let mut lines: Vec<(u64, String)> = Vec::new();
         let mut exits: Vec<(u64, Option<i32>)> = Vec::new();
         for job in &self.jobs {
@@ -898,50 +913,61 @@ impl TaskDeck {
         }
         for (job, text) in lines {
             let tone = classify(&text);
-            // 并行时把来源标在行首：两路 gradle 的输出交错，不标就分不清谁是谁
-            let text = match self.job_prefix(job) {
-                Some(prefix) => format!("{prefix}{text}"),
-                None => text,
+            // 行里只存原始文本，来源靠 `project` 字段；前缀在渲染时按视图决定加不加
+            let Some(project) = owners.get(&job) else {
+                continue;
             };
-            self.push_job_log(job, tone, text);
+            let project = project.clone();
+            self.push_job_log(&project, tone, text);
         }
         for (job, code) in exits {
             self.finish_job(job, code);
         }
     }
 
-    /// 并行时给输出行加个短名前缀；只有一个任务时不加，保持原来的输出样子。
-    fn job_prefix(&self, id: u64) -> Option<String> {
-        if self.jobs.len() < 2 {
-            return None;
+    /// 工程短名：优先用启动时记下的，其次现查工程列表，最后退回路径末段。
+    fn project_label(&self, project: &str) -> String {
+        if let Some(label) = self.project_labels.get(project) {
+            return label.clone();
         }
-        let name = self.job_names.get(&id)?;
-        Some(format!("[{name}] "))
+        if let Some(found) = self.projects.iter().find(|item| item.id == project) {
+            return short_name(&found.display_name);
+        }
+        short_name(project.rsplit('\\').next().unwrap_or(project))
     }
 
-    /// 控制台的 tab：出现在日志里的任务，按任务号排。
-    fn log_tabs(&self) -> Vec<(u64, String)> {
-        let mut ids: Vec<u64> = self.logs.iter().filter_map(|line| line.job).collect();
-        ids.sort_unstable();
-        ids.dedup();
+    /// 控制台的 tab：出现在日志里的工程，按左栏顺序排（认不出的排在后面）。
+    ///
+    /// 按工程而不是按任务：同一个工程跑五次还是一个 tab，跑的次数不会再堆 tab。
+    fn console_tabs(&self) -> Vec<(String, String)> {
+        let mut owners: Vec<String> = self.logs.iter().filter_map(|line| line.project.clone()).collect();
+        owners.sort();
+        owners.dedup();
+        let mut ids: Vec<String> = Vec::new();
+        for project in &self.projects {
+            if owners.contains(&project.id) && !ids.contains(&project.id) {
+                ids.push(project.id.clone());
+            }
+        }
+        for owner in owners {
+            if !ids.contains(&owner) {
+                ids.push(owner);
+            }
+        }
         ids.into_iter()
             .map(|id| {
-                let label = self
-                    .job_names
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("任务 {id}"));
+                let label = self.project_label(&id);
                 (id, label)
             })
             .collect()
     }
 
-    /// 清空控制台：看着某一任务时只清它，看「全部」时全清。
+    /// 清空控制台：看着某个工程时只清它、并且留在它上面；看「全部」时全清。
     fn clear_logs(&mut self) {
-        match self.log_filter {
-            Some(job) => {
-                self.logs.retain(|line| line.job != Some(job));
-                self.log_filter = None;
+        match &self.log_filter {
+            Some(project) => {
+                self.logs
+                    .retain(|line| line.project.as_deref() != Some(project.as_str()));
             }
             None => self.logs.clear(),
         }
@@ -995,7 +1021,7 @@ impl TaskDeck {
             Outcome::Ok => Tone::Normal,
             _ => Tone::Err,
         };
-        self.push_job_log(id, tone, text.clone());
+        self.push_job_log(&job.project, tone, text.clone());
         self.status_line = text;
         self.outcome.insert(job.project, outcome);
         // 空出一个位置，从队列里补下一个
@@ -1275,6 +1301,9 @@ impl TaskDeck {
             self.selected = Some(index);
             if container {
                 self.toggle_collapsed(&id);
+            } else {
+                // 点到哪个工程，控制台就只看哪个工程的输出（「全部」还在 tab 里）
+                self.log_filter = Some(id.clone());
             }
             if !container && self.env.get(&self.projects[index].id).is_none() {
                 let report =
@@ -1629,14 +1658,65 @@ impl TaskDeck {
 
     fn console_panel(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        // 看着的任务已经被清空（或日志被裁掉）就回到「全部」，别停在一个空 tab 上
-        if let Some(job) = self.log_filter {
-            if !self.logs.iter().any(|line| line.job == Some(job)) {
+        // 看着的工程被移除（不在列表里）才回到「全部」。只是暂时没输出就留着——
+        // 刚点完编译、进程还没吐第一行时视角被拽走，比空着更难受。
+        if let Some(project) = &self.log_filter {
+            if !self.projects.iter().any(|item| &item.id == project) {
                 self.log_filter = None;
             }
         }
-        let tabs = self.log_tabs();
-        let filter = self.log_filter;
+        let mut tabs = self.console_tabs();
+        let filter = self.log_filter.clone();
+        // 看着的工程日志被清空后 tab 会消失，但视角还停在它上面：
+        // 补一个 tab 出来，否则界面上看不出自己正在看谁
+        if let Some(project) = &filter {
+            if !tabs.iter().any(|(id, _)| id == project) {
+                tabs.push((project.clone(), self.project_label(project)));
+            }
+        }
+        let filtered_label = filter.as_deref().map(|project| self.project_label(project));
+        // 界面自己说的话（启动失败、更新提示这种）不属于任何工程，哪个视图里都得看得见，
+        // 否则盯在某个工程上时，操作失败的原因会被过滤掉。
+        let visible: Vec<&LogLine> = self
+            .logs
+            .iter()
+            .filter(|line| match &filter {
+                Some(project) => {
+                    line.project.is_none() || line.project.as_deref() == Some(project.as_str())
+                }
+                None => true,
+            })
+            .collect();
+        let has_own = match &filter {
+            Some(project) => self
+                .logs
+                .iter()
+                .any(|line| line.project.as_deref() == Some(project.as_str())),
+            None => !visible.is_empty(),
+        };
+        // 「全部」里混着多个工程的输出才加行前缀；只看一个工程时再标一遍纯属噪音
+        let mut owners: Vec<&str> = visible
+            .iter()
+            .filter_map(|line| line.project.as_deref())
+            .collect();
+        owners.sort_unstable();
+        owners.dedup();
+        let spanning = owners.len() > 1;
+        let labels: HashMap<String, String> = owners
+            .iter()
+            .map(|project| ((*project).to_string(), self.project_label(project)))
+            .collect();
+        // 屏幕上是带前缀的样子，复制出去的也得是同一份
+        let rows: Vec<(Tone, String)> = visible
+            .iter()
+            .map(|line| (line.tone, log_line_text(line, &labels, spanning)))
+            .collect();
+        let empty_text = match &filtered_label {
+            Some(label) => format!("{label} 还没有输出"),
+            None => "尚无输出".to_string(),
+        };
+        // 这个工程（或全部视图）还没有任何输出时给一句提示；界面消息照常往下显示
+        let show_empty = !has_own;
         ui.column()
             .w_fill()
             .h_fill()
@@ -1650,19 +1730,19 @@ impl TaskDeck {
                     .items_center()
                     .children(|ui| {
                         ui.text("输出").text_sm().text_color(theme.muted_foreground);
-                        // 每个出过输出的任务一个 tab：两路构建交错时按任务看
+                        // 每个出过输出的工程一个 tab：并行时按工程看，跑几次都是一个 tab
                         let all_active = filter.is_none();
                         let button = ui.button("全部").small();
                         let button = if all_active { button.primary() } else { button.outline() };
                         if button.clicked() {
                             self.log_filter = None;
                         }
-                        for (job, label) in &tabs {
-                            let active = filter == Some(*job);
+                        for (project, label) in &tabs {
+                            let active = filter.as_deref() == Some(project.as_str());
                             let button = ui.button(label.clone()).small();
                             let button = if active { button.primary() } else { button.outline() };
                             if button.clicked() {
-                                self.log_filter = Some(*job);
+                                self.log_filter = Some(project.clone());
                             }
                         }
                         ui.spacer();
@@ -1670,11 +1750,9 @@ impl TaskDeck {
                             self.clear_logs();
                         }
                         if ui.button("复制").small().clicked() {
-                            let text = self
-                                .logs
+                            let text = rows
                                 .iter()
-                                .filter(|line| filter.is_none() || line.job == filter)
-                                .map(|line| line.text.as_str())
+                                .map(|(_, text)| text.as_str())
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             ui.copy_text(text);
@@ -1687,22 +1765,19 @@ impl TaskDeck {
                     .p(10)
                     .stick_to_end()
                     .children(|ui| {
-                        let visible: Vec<&LogLine> = self
-                            .logs
-                            .iter()
-                            .filter(|line| filter.is_none() || line.job == filter)
-                            .collect();
-                        if visible.is_empty() {
-                            ui.text("尚无输出").text_sm().text_color(theme.muted_foreground);
+                        if show_empty {
+                            ui.text(empty_text.clone())
+                                .text_sm()
+                                .text_color(theme.muted_foreground);
                         }
-                        for line in visible {
-                            let color = match line.tone {
+                        for (tone, text) in &rows {
+                            let color = match tone {
                                 Tone::Normal => theme.foreground,
                                 Tone::Cmd => theme.accent,
                                 Tone::Warn => theme.warning,
                                 Tone::Err => theme.danger,
                             };
-                            ui.text(line.text.clone()).text_sm().text_color(color);
+                            ui.text(text.clone()).text_sm().text_color(color);
                         }
                     });
             });
@@ -2767,6 +2842,20 @@ fn short_name(name: &str) -> String {
     }
 }
 
+/// 一行日志在屏幕上长什么样。
+///
+/// 只有「全部」里混着多个工程的输出时才加 `[短名] ` 前缀：只看一个工程时，
+/// 每行都顶着同一个名字纯属浪费横向空间。
+fn log_line_text(line: &LogLine, labels: &HashMap<String, String>, spanning: bool) -> String {
+    match &line.project {
+        Some(project) if spanning => match labels.get(project) {
+            Some(label) => format!("[{label}] {}", line.text),
+            None => line.text.clone(),
+        },
+        _ => line.text.clone(),
+    }
+}
+
 /// 把一个任务的管道收干：行进 `lines`，返回退出码（还没退出就是 `None`）。
 ///
 /// 读到 `Exit` 不能立刻 break：Exit 是 `child.wait()` 那个线程发的，可能先于最后几行到达，
@@ -3003,11 +3092,11 @@ mod tests {
         deck.jobs
             .push(job_on("d:\\repo\\easyhome", TaskAction::CargoBuildDebug, rx));
         for i in 0..(LOG_LIMIT - 100) {
-            deck.push_job_log(1, Tone::Normal, format!("line {i}"));
+            deck.push_job_log("d:\\repo\\easyhome", Tone::Normal, format!("line {i}"));
         }
 
         // 只有一个任务时预算就是 LOG_LIMIT：和单任务时代保留的行数一致
-        assert_eq!(deck.job_log_budget(), LOG_LIMIT);
+        assert_eq!(deck.log_budget(), LOG_LIMIT);
         assert_eq!(deck.logs.len(), LOG_LIMIT - 100, "一行都不该丢");
     }
 
@@ -3023,11 +3112,15 @@ mod tests {
         deck.jobs.push(second);
 
         for i in 0..(LOG_LIMIT / 2 + 200) {
-            deck.push_job_log(1, Tone::Normal, format!("line {i}"));
+            deck.push_job_log("d:\\repo\\easyhome", Tone::Normal, format!("line {i}"));
         }
-        deck.push_job_log(2, Tone::Normal, "另一个任务的输出");
+        deck.push_job_log("d:\\repo\\bridge\\androidapp", Tone::Normal, "另一个任务的输出");
 
-        let mine: Vec<&LogLine> = deck.logs.iter().filter(|line| line.job == Some(1)).collect();
+        let mine: Vec<&LogLine> = deck
+            .logs
+            .iter()
+            .filter(|line| line.project.as_deref() == Some("d:\\repo\\easyhome"))
+            .collect();
         assert_eq!(mine.len(), LOG_LIMIT / 2, "两个任务各分一半");
         assert!(
             mine[0].text.starts_with("line 200"),
@@ -3035,8 +3128,28 @@ mod tests {
             mine[0].text
         );
         assert!(
-            deck.logs.iter().any(|line| line.job == Some(2)),
+            deck.logs
+                .iter()
+                .any(|line| line.project.as_deref() == Some("d:\\repo\\bridge\\androidapp")),
             "吵闹的任务不能把另一个的输出挤没"
+        );
+    }
+
+    /// 同一个工程跑多轮：日志落在同一个 tab、共用一份预算，不会越攒越多。
+    #[test]
+    fn repeated_runs_of_one_project_share_a_single_tab() {
+        let mut deck = demo_deck();
+        let first = "d:\\repo\\easyhome";
+        let second = "d:\\repo\\bridge\\androidapp";
+        deck.push_job_log(first, Tone::Normal, "第一轮");
+        deck.push_job_log(second, Tone::Normal, "bridge 的输出");
+        deck.push_job_log(first, Tone::Normal, "第二轮");
+
+        let tabs: Vec<String> = deck.console_tabs().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            tabs,
+            vec![second.to_string(), first.to_string()],
+            "按左栏顺序、每个工程一个 tab"
         );
     }
 
@@ -3184,51 +3297,61 @@ mod tests {
     }
 
     #[test]
-    fn only_concurrent_output_gets_a_prefix() {
-        let mut deck = demo_deck();
-        let (_tx, rx) = std::sync::mpsc::channel();
-        deck.jobs
-            .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx));
-        deck.job_names.insert(1, short_name("easyhome"));
-        assert_eq!(deck.job_prefix(1), None, "单个任务保持原样输出");
+    fn prefix_only_shows_up_when_projects_are_mixed() {
+        let mut labels = HashMap::new();
+        labels.insert("d:\\repo\\easyhome".to_string(), "easyhome".to_string());
+        let line = LogLine {
+            tone: Tone::Normal,
+            text: "building".to_string(),
+            project: Some("d:\\repo\\easyhome".to_string()),
+        };
+        assert_eq!(
+            log_line_text(&line, &labels, false),
+            "building",
+            "只看一个工程时不加前缀"
+        );
+        assert_eq!(
+            log_line_text(&line, &labels, true),
+            "[easyhome] building",
+            "几个工程的输出混在一起才标来源"
+        );
 
-        let (_tx2, rx2) = std::sync::mpsc::channel();
-        let mut second = job_on("d:\\repo\\bridge", TaskAction::GradleDebug, rx2);
-        second.id = 2;
-        deck.jobs.push(second);
-        deck.job_names.insert(2, short_name("bridge"));
-
-        assert_eq!(deck.job_prefix(1), Some("[easyhome] ".to_string()));
-        assert_eq!(deck.job_prefix(2), Some("[bridge] ".to_string()));
-        assert_eq!(deck.job_prefix(9), None, "认不出的任务不加前缀");
+        let mine = LogLine {
+            tone: Tone::Normal,
+            text: "界面自己说的话".to_string(),
+            project: None,
+        };
+        assert_eq!(log_line_text(&mine, &labels, true), "界面自己说的话");
     }
 
     #[test]
-    fn log_tabs_follow_the_lines_and_clear_keeps_the_asked_one() {
+    fn console_tabs_follow_the_lines_and_clear_keeps_the_one_asked() {
         let mut deck = demo_deck();
-        let (_tx1, rx1) = std::sync::mpsc::channel();
-        let (_tx2, rx2) = std::sync::mpsc::channel();
-        deck.jobs
-            .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx1));
-        let mut second = job_on("d:\\repo\\bridge", TaskAction::GradleDebug, rx2);
-        second.id = 2;
-        deck.jobs.push(second);
-        deck.job_names.insert(1, "easyhome".to_string());
-        deck.job_names.insert(2, "bridge".to_string());
-        deck.push_job_log(1, Tone::Normal, "a");
-        deck.push_job_log(2, Tone::Normal, "b");
+        let easyhome = "d:\\repo\\easyhome";
+        let android = "d:\\repo\\bridge\\androidapp";
+        deck.push_job_log(android, Tone::Normal, "b");
+        deck.push_job_log(easyhome, Tone::Normal, "a");
         deck.push_log(Tone::Normal, "界面自己说的话");
 
-        let tabs = deck.log_tabs();
-        assert_eq!(tabs, vec![(1, "easyhome".to_string()), (2, "bridge".to_string())]);
+        // 按左栏顺序排（androidapp 在 easyhome 前面），不是按谁先输出
+        let tabs: Vec<String> = deck.console_tabs().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(tabs, vec![android.to_string(), easyhome.to_string()]);
+        let label = deck.project_label(easyhome);
+        assert!(!label.is_empty(), "tab 上得有工程名");
 
-        // 看着 1 号时「清空」只清它，别的任务和界面日志都留着
-        deck.log_filter = Some(1);
+        // 看着某个工程时「清空」只清它，别的工程和界面日志都留着，视角也不跳走
+        deck.log_filter = Some(easyhome.to_string());
         deck.clear_logs();
-        assert!(deck.logs.iter().all(|line| line.job != Some(1)));
-        assert!(deck.logs.iter().any(|line| line.job == Some(2)));
-        assert!(deck.logs.iter().any(|line| line.job.is_none()));
-        assert_eq!(deck.log_filter, None, "清完回到全部");
+        assert!(deck
+            .logs
+            .iter()
+            .all(|line| line.project.as_deref() != Some(easyhome)));
+        assert!(deck
+            .logs
+            .iter()
+            .any(|line| line.project.as_deref() == Some(android)));
+        assert!(deck.logs.iter().any(|line| line.project.is_none()));
+        assert_eq!(deck.log_filter, Some(easyhome.to_string()), "清完还停在原工程上");
     }
 
     #[test]
@@ -3318,6 +3441,8 @@ mod tests {
 
         assert_eq!(deck.jobs.len(), 2, "两个工程应该同时在跑");
         assert_eq!(deck.parallel_limit, 2);
+        // 点了按钮的那个工程，控制台跟过去
+        assert_eq!(deck.log_filter.as_deref(), Some(ids[1].as_str()));
 
         let deadline = Instant::now() + Duration::from_secs(30);
         while !deck.jobs.is_empty() && Instant::now() < deadline {
@@ -3328,17 +3453,24 @@ mod tests {
         assert!(deck.jobs.is_empty(), "两个任务都该收口");
         assert_eq!(deck.outcome.get(&ids[0]), Some(&Outcome::Ok));
         assert_eq!(deck.outcome.get(&ids[1]), Some(&Outcome::Ok));
-        // 并行时输出带工程前缀，两路都进来了
+        // 两路的输出都进来了，各自挂在各自的工程名下
+        let labels: std::collections::HashMap<String, String> = deck
+            .projects
+            .iter()
+            .map(|project| (project.id.clone(), project.display_name.clone()))
+            .collect();
         assert!(
-            deck.logs
-                .iter()
-                .any(|line| line.text.starts_with("[alpha] building")),
+            deck.logs.iter().any(|line| {
+                line.project.as_deref() == Some(ids[0].as_str())
+                    && log_line_text(line, &labels, true).starts_with("[alpha] building")
+            }),
             "缺 alpha 的输出"
         );
         assert!(
-            deck.logs
-                .iter()
-                .any(|line| line.text.starts_with("[beta] building")),
+            deck.logs.iter().any(|line| {
+                line.project.as_deref() == Some(ids[1].as_str())
+                    && log_line_text(line, &labels, true).starts_with("[beta] building")
+            }),
             "缺 beta 的输出"
         );
         std::fs::remove_dir_all(&base).ok();
