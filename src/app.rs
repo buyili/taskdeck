@@ -95,6 +95,10 @@ pub struct TaskDeck {
     queue: VecDeque<Candidate>,
     /// 同时允许跑几个（调度层的容量）。
     parallel_limit: usize,
+    /// 任务号的短名（工程显示名截断），任务收口后仍留着给控制台的 tab 用。
+    job_names: HashMap<u64, String>,
+    /// 控制台正在看哪个任务的输出；`None` 是「全部」。
+    log_filter: Option<u64>,
     /// 下一个任务的序号。
     next_job_id: u64,
     outcome: HashMap<String, Outcome>,
@@ -241,6 +245,8 @@ impl TaskDeck {
             jobs: Vec::new(),
             queue: VecDeque::new(),
             parallel_limit: DEFAULT_PARALLEL,
+            job_names: HashMap::new(),
+            log_filter: None,
             next_job_id: 1,
             outcome: HashMap::new(),
             left_width: saved.left_width,
@@ -670,6 +676,8 @@ impl TaskDeck {
 
         let job = self.next_job_id;
         self.next_job_id += 1;
+        self.job_names
+            .insert(job, short_name(&project.display_name));
         self.push_job_log(job, Tone::Cmd, format!("> {command}"));
         self.push_job_log(job, Tone::Normal, format!("工作目录 {}", cwd.display()));
         self.jobs.push(Job {
@@ -896,15 +904,57 @@ impl TaskDeck {
         if self.jobs.len() < 2 {
             return None;
         }
-        let job = self.jobs.iter().find(|job| job.id == id)?;
-        let name = self
-            .projects
-            .iter()
-            .find(|project| project.id == job.project)
-            .map(|project| project.display_name.clone())
-            .unwrap_or_else(|| "?".to_string());
-        let short: String = name.chars().take(8).collect();
-        Some(format!("[{short}] "))
+        let name = self.job_names.get(&id)?;
+        Some(format!("[{name}] "))
+    }
+
+    /// 控制台的 tab：出现在日志里的任务，按任务号排。
+    fn log_tabs(&self) -> Vec<(u64, String)> {
+        let mut ids: Vec<u64> = self.logs.iter().filter_map(|line| line.job).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .map(|id| {
+                let label = self
+                    .job_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("任务 {id}"));
+                (id, label)
+            })
+            .collect()
+    }
+
+    /// 清空控制台：看着某一任务时只清它，看「全部」时全清。
+    fn clear_logs(&mut self) {
+        match self.log_filter {
+            Some(job) => {
+                self.logs.retain(|line| line.job != Some(job));
+                self.log_filter = None;
+            }
+            None => self.logs.clear(),
+        }
+    }
+
+    /// 全部中止：正在跑的逐条停，排队的直接清掉。
+    fn stop_all(&mut self) {
+        let ids: Vec<u64> = self.jobs.iter().map(|job| job.id).collect();
+        let count = ids.len();
+        for id in ids {
+            self.stop_job(id);
+        }
+        let queued = self.queue.len();
+        self.queue.clear();
+        let text = if count == 0 && queued == 0 {
+            "没有在跑的任务".to_string()
+        } else if count == 0 {
+            format!("已清掉 {queued} 个排队任务")
+        } else if queued == 0 {
+            format!("已请求中止 {count} 个任务")
+        } else {
+            format!("已请求中止 {count} 个任务，清掉 {queued} 个排队")
+        };
+        self.status_line = text;
     }
 
     /// 收口一条任务：定结果、写摘要、记工程状态。
@@ -965,6 +1015,32 @@ impl TaskDeck {
                     .text_sm()
                     .text_color(version_color);
                 ui.spacer();
+                // 并行容量胶囊：到上限变强调色，「全部中止」跟着出现
+                if !self.jobs.is_empty() || !self.queue.is_empty() {
+                    let full = self.jobs.len() >= self.parallel_limit;
+                    let color = if full { theme.accent } else { theme.muted_foreground };
+                    ui.container(
+                        Style::row()
+                            .px(8)
+                            .py(3)
+                            .gap(4)
+                            .items_center()
+                            .rounded(999)
+                            .bg(theme.background.mix(theme.accent, if full { 0.16 } else { 0.06 })),
+                    )
+                    .children(|ui| {
+                        let mut text = format!("运行 {}/{}", self.jobs.len(), self.parallel_limit);
+                        if !self.queue.is_empty() {
+                            text.push_str(&format!(" · 排队 {}", self.queue.len()));
+                        }
+                        ui.text(text).text_sm().text_color(color);
+                    });
+                }
+                if !self.jobs.is_empty() {
+                    if ui.button("全部中止").small().danger().clicked() {
+                        self.stop_all();
+                    }
+                }
                 if ui.button("检查更新").small().clicked() {
                     self.begin_check();
                 }
@@ -1124,6 +1200,17 @@ impl TaskDeck {
             self.icons.get(project.kind).cloned()
         };
         let dot = self.dot_color(index, theme);
+        // 行内状态文字：运行中/排队时把话说清楚，不靠点颜色猜
+        let state_hint: Option<(String, cpui::Color)> = if let Some(job) =
+            self.job_for(&id)
+        {
+            Some((
+                format!("{} {}", job.action.label(), job.started.elapsed().as_secs()),
+                theme.accent,
+            ))
+        } else {
+            self.queue_position(&id).map(|_| ("排队".to_string(), theme.muted_foreground))
+        };
         let background = if selected {
             theme.background.mix(theme.accent, 0.16)
         } else {
@@ -1162,6 +1249,9 @@ impl TaskDeck {
                             .text_color(theme.muted_foreground);
                     }
                     ui.spacer();
+                    if let Some((text, color)) = &state_hint {
+                        ui.text(text.clone()).text_sm().text_color(*color);
+                    }
                     // 容器行没有环境可测，状态点留空，免得看着像环境缺失
                     if !container {
                         ui.text("●").text_color(dot);
@@ -1248,6 +1338,10 @@ impl TaskDeck {
         };
         if self.job_for(&project.id).is_some() {
             return theme.accent;
+        }
+        // 排队中用淡一档的强调色：和「已中止」的警示色、上次结果的绿红都分得开
+        if self.queue_position(&project.id).is_some() {
+            return theme.accent.mix(theme.background, 0.45);
         }
         match self.outcome.get(&project.id) {
             Some(Outcome::Ok) => theme.success,
@@ -1524,6 +1618,14 @@ impl TaskDeck {
 
     fn console_panel(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        // 看着的任务已经被清空（或日志被裁掉）就回到「全部」，别停在一个空 tab 上
+        if let Some(job) = self.log_filter {
+            if !self.logs.iter().any(|line| line.job == Some(job)) {
+                self.log_filter = None;
+            }
+        }
+        let tabs = self.log_tabs();
+        let filter = self.log_filter;
         ui.column()
             .w_fill()
             .h_fill()
@@ -1537,14 +1639,30 @@ impl TaskDeck {
                     .items_center()
                     .children(|ui| {
                         ui.text("输出").text_sm().text_color(theme.muted_foreground);
+                        // 每个出过输出的任务一个 tab：两路构建交错时按任务看
+                        let all_active = filter.is_none();
+                        let button = ui.button("全部").small();
+                        let button = if all_active { button.primary() } else { button.outline() };
+                        if button.clicked() {
+                            self.log_filter = None;
+                        }
+                        for (job, label) in &tabs {
+                            let active = filter == Some(*job);
+                            let button = ui.button(label.clone()).small();
+                            let button = if active { button.primary() } else { button.outline() };
+                            if button.clicked() {
+                                self.log_filter = Some(*job);
+                            }
+                        }
                         ui.spacer();
                         if ui.button("清空").small().clicked() {
-                            self.logs.clear();
+                            self.clear_logs();
                         }
                         if ui.button("复制").small().clicked() {
                             let text = self
                                 .logs
                                 .iter()
+                                .filter(|line| filter.is_none() || line.job == filter)
                                 .map(|line| line.text.as_str())
                                 .collect::<Vec<_>>()
                                 .join("\n");
@@ -1558,10 +1676,15 @@ impl TaskDeck {
                     .p(10)
                     .stick_to_end()
                     .children(|ui| {
-                        if self.logs.is_empty() {
+                        let visible: Vec<&LogLine> = self
+                            .logs
+                            .iter()
+                            .filter(|line| filter.is_none() || line.job == filter)
+                            .collect();
+                        if visible.is_empty() {
                             ui.text("尚无输出").text_sm().text_color(theme.muted_foreground);
                         }
-                        for line in &self.logs {
+                        for line in visible {
                             let color = match line.tone {
                                 Tone::Normal => theme.foreground,
                                 Tone::Cmd => theme.accent,
@@ -2433,7 +2556,7 @@ impl TaskDeck {
         }
         if let Some(shortcut) = Shortcut::parse("ctrl-l") {
             if ui.shortcut_pressed(shortcut) {
-                self.logs.clear();
+                self.clear_logs();
             }
         }
     }
@@ -2588,6 +2711,16 @@ fn name_of_path(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 控制台 tab 和并行前缀用的短名：超过 8 个字就截断，免得挤掉整行。
+fn short_name(name: &str) -> String {
+    let short: String = name.chars().take(8).collect();
+    if short.chars().count() < name.chars().count() {
+        format!("{short}…")
+    } else {
+        short
+    }
 }
 
 /// 把一个任务的管道收干：行进 `lines`，返回退出码（还没退出就是 `None`）。
@@ -3012,19 +3145,137 @@ mod tests {
         let (_tx, rx) = std::sync::mpsc::channel();
         deck.jobs
             .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx));
+        deck.job_names.insert(1, short_name("easyhome"));
         assert_eq!(deck.job_prefix(1), None, "单个任务保持原样输出");
 
         let (_tx2, rx2) = std::sync::mpsc::channel();
         let mut second = job_on("d:\\repo\\bridge", TaskAction::GradleDebug, rx2);
         second.id = 2;
         deck.jobs.push(second);
+        deck.job_names.insert(2, short_name("bridge"));
 
         assert_eq!(deck.job_prefix(1), Some("[easyhome] ".to_string()));
         assert_eq!(deck.job_prefix(2), Some("[bridge] ".to_string()));
         assert_eq!(deck.job_prefix(9), None, "认不出的任务不加前缀");
     }
 
+    #[test]
+    fn log_tabs_follow_the_lines_and_clear_keeps_the_asked_one() {
+        let mut deck = demo_deck();
+        let (_tx1, rx1) = std::sync::mpsc::channel();
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on("d:\\repo\\easyhome", TaskAction::GradleDebug, rx1));
+        let mut second = job_on("d:\\repo\\bridge", TaskAction::GradleDebug, rx2);
+        second.id = 2;
+        deck.jobs.push(second);
+        deck.job_names.insert(1, "easyhome".to_string());
+        deck.job_names.insert(2, "bridge".to_string());
+        deck.push_job_log(1, Tone::Normal, "a");
+        deck.push_job_log(2, Tone::Normal, "b");
+        deck.push_log(Tone::Normal, "界面自己说的话");
+
+        let tabs = deck.log_tabs();
+        assert_eq!(tabs, vec![(1, "easyhome".to_string()), (2, "bridge".to_string())]);
+
+        // 看着 1 号时「清空」只清它，别的任务和界面日志都留着
+        deck.log_filter = Some(1);
+        deck.clear_logs();
+        assert!(deck.logs.iter().all(|line| line.job != Some(1)));
+        assert!(deck.logs.iter().any(|line| line.job == Some(2)));
+        assert!(deck.logs.iter().any(|line| line.job.is_none()));
+        assert_eq!(deck.log_filter, None, "清完回到全部");
+    }
+
+    #[test]
+    fn short_names_are_cut_to_eight_chars() {
+        assert_eq!(short_name("bridge"), "bridge");
+        assert_eq!(short_name("一个特别长的工程名字"), "一个特别长的工程…");
+    }
+
+    #[test]
+    fn stopping_everything_also_drains_the_queue() {
+        let mut deck = demo_deck();
+        deck.queue
+            .push_back(Candidate::new("d:\\repo\\easyhome", TaskAction::GradleDebug));
+
+        deck.stop_all();
+
+        assert!(deck.queue.is_empty(), "全部中止连排队的也清掉");
+        assert!(deck.status_line.contains("排队"), "{}", deck.status_line);
+    }
+
     fn demo_index(deck: &TaskDeck, id: &str) -> Option<usize> {
         deck.projects.iter().position(|project| project.id == id)
+    }
+
+    /// 端到端：两个临时工程各跑一个 1 秒的假 gradlew，验证它们真的同时在跑。
+    /// 只在 Windows 上跑：Gradle 入口走 `cmd /c gradlew.bat`。
+    #[cfg(windows)]
+    #[test]
+    fn two_projects_really_run_at_the_same_time() {
+        let base = std::env::temp_dir().join("td-parallel");
+        let _ = std::fs::remove_dir_all(&base);
+        let mut deck = TaskDeck::new(Saved::default(), Vec::new(), crate::instance::idle());
+        let mut ids = Vec::new();
+        for name in ["alpha", "beta"] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).expect("建临时工程");
+            // 假 gradlew：打印一行，停 1 秒，再打印一行
+            std::fs::write(
+                dir.join("gradlew.bat"),
+                "@echo off\r\necho building %1\r\nping -n 2 127.0.0.1 >nul\r\necho done\r\n",
+            )
+            .expect("写假 gradlew");
+            let id = dir.display().to_string().to_lowercase();
+            deck.projects.push(Project {
+                id: id.clone(),
+                path: dir.clone(),
+                build_root: dir.clone(),
+                display_name: name.to_string(),
+                kind: ProjectKind::Android,
+                modules: Vec::new(),
+                module: None,
+                entry: None,
+                note: String::new(),
+                parent: None,
+                implicit: false,
+                child_count: 0,
+                platforms: FlutterPlatforms::default(),
+            });
+            ids.push(id);
+        }
+
+        deck.selected = Some(0);
+        deck.request(TaskAction::GradleDebug);
+        deck.selected = Some(1);
+        deck.request(TaskAction::GradleDebug);
+
+        assert_eq!(deck.jobs.len(), 2, "两个工程应该同时在跑");
+        assert_eq!(deck.parallel_limit, 2);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !deck.jobs.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            deck.poll();
+        }
+
+        assert!(deck.jobs.is_empty(), "两个任务都该收口");
+        assert_eq!(deck.outcome.get(&ids[0]), Some(&Outcome::Ok));
+        assert_eq!(deck.outcome.get(&ids[1]), Some(&Outcome::Ok));
+        // 并行时输出带工程前缀，两路都进来了
+        assert!(
+            deck.logs
+                .iter()
+                .any(|line| line.text.starts_with("[alpha] building")),
+            "缺 alpha 的输出"
+        );
+        assert!(
+            deck.logs
+                .iter()
+                .any(|line| line.text.starts_with("[beta] building")),
+            "缺 beta 的输出"
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 }
