@@ -205,8 +205,8 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 ```powershell
 # 1. 先改 Cargo.toml 的 version，提交推送
 # 2. 打 tag 推上去，CI 自动构建并发布
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 - tag 必须和 `Cargo.toml` 的版本一致，不一致时 workflow 会在第一步就失败，避免发出「版本号对不上」的包。
@@ -241,7 +241,7 @@ git push origin v0.4.1
 - 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题、常用工作区（`recent_dirs`）、dotnet 位置、同时运行的任务数、每个工程的 Flutter 运行目标、是否自动查询设备、是否开终端窗口（`run_in_terminal`）
 - 快捷键：Ctrl+O 添加工程，F5 重新识别，Ctrl+L 清空控制台（看着某工程时只清它）
 - 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
-- 构建类型区分：标题与顶栏标注 Debug/Release，图标分两套（Debug 是橙色底），两套配置文件互不干扰
+- 构建类型区分：标题与顶栏标注 Debug/Release，图标分两套（Debug 是橙色底）；配置文件两个构建**共用一份** `config.json`，调试时加的工程正式版直接可见。便携版（exe 同目录或其上两级放 `.portable`）把配置放到标记所在目录，`target\debug` 与 `target\release` 因此在工程根共用同一份
 - 版本显示：顶栏常驻 `v<版本> · <通道>`
 - 在线更新：查 GitHub 最新 Release、版本比对；安装版走 setup.exe，便携版下载 zip 后自动替换自己并重启，替换时排除配置文件
 
