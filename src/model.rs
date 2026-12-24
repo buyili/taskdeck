@@ -97,6 +97,175 @@ impl FlutterPlatforms {
     }
 }
 
+/// 运行目标的类别：决定「运行」要不要 adb、占不占设备车道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunTargetKind {
+    Windows,
+    Web,
+    Android,
+    Other,
+}
+
+/// 「运行」时 `flutter run -d` 后面跟的那个目标。
+///
+/// 只有 `id` 会进命令；`kind` 用来判断要不要 adb、以及这个工程能不能跑它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTarget {
+    pub id: String,
+    pub name: String,
+    pub kind: RunTargetKind,
+}
+
+impl RunTarget {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, kind: RunTargetKind) -> Self {
+        RunTarget {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        }
+    }
+
+    /// 按钮后缀用的短名：真机 serial 太长，掐到 12 个字符，完整值在 tooltip 里。
+    pub fn label(&self) -> String {
+        let short: String = self.id.chars().take(12).collect();
+        if short.chars().count() < self.id.chars().count() {
+            format!("{short}…")
+        } else {
+            short
+        }
+    }
+}
+
+/// 不跑 `flutter devices` 也能列出来的目标：本机桌面和浏览器。
+///
+/// 真机 / 模拟器的 id 随插拔变化，只能靠查询拿到，不在这里猜。
+pub fn static_targets(platforms: FlutterPlatforms) -> Vec<RunTarget> {
+    let mut out = Vec::new();
+    if platforms.windows {
+        out.push(RunTarget::new("windows", "Windows 桌面", RunTargetKind::Windows));
+    }
+    if platforms.web {
+        out.push(RunTarget::new("chrome", "Chrome", RunTargetKind::Web));
+    }
+    out
+}
+
+/// 默认运行目标：Windows 优先，其次 Chrome，Android 留空等用户选。
+///
+/// Windows 是唯一不用 adb、不用浏览器、不用模拟器就能跑的目标；
+/// Android 的 serial 每次插拔都变，写死一个只会跑错设备。
+pub fn default_run_target(platforms: FlutterPlatforms) -> Option<RunTarget> {
+    static_targets(platforms).into_iter().next()
+}
+
+/// 这个平台集合能不能跑某类目标。
+pub fn target_fits(platforms: FlutterPlatforms, kind: RunTargetKind) -> bool {
+    match kind {
+        RunTargetKind::Windows => platforms.windows,
+        RunTargetKind::Web => platforms.web,
+        RunTargetKind::Android => platforms.android,
+        // 认不出类别的（iOS 之类）原样留着，跑不起来时由 flutter 自己报错
+        RunTargetKind::Other => true,
+    }
+}
+
+/// 把配置里存的目标 id 还原成目标；平台已经不支持的（`windows/` 被删）就作废。
+pub fn resolve_target(project: &Project, id: &str) -> Option<RunTarget> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if id == "windows" {
+        return project
+            .platforms
+            .windows
+            .then(|| RunTarget::new("windows", "Windows 桌面", RunTargetKind::Windows));
+    }
+    if matches!(id, "chrome" | "edge" | "web-server") {
+        return project
+            .platforms
+            .web
+            .then(|| RunTarget::new(id, id, RunTargetKind::Web));
+    }
+    // 剩下的当设备 id（真机 / 模拟器 serial）认，工程得带 android/ 宿主目录
+    project
+        .platforms
+        .android
+        .then(|| RunTarget::new(id, id, RunTargetKind::Android))
+}
+
+/// `flutter devices --machine` 的一条记录，只取用得上的字段。
+#[derive(serde::Deserialize)]
+struct ProbeDevice {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "targetPlatform")]
+    target_platform: String,
+    #[serde(default, rename = "platformType")]
+    platform_type: String,
+    #[serde(default = "supported_by_default", rename = "isSupported")]
+    supported: bool,
+}
+
+fn supported_by_default() -> bool {
+    true
+}
+
+/// 解析 `flutter devices --machine` 的 stdout。
+///
+/// 前面可能混着 Flutter 自己的提示行，所以只取第一对方括号之间的 JSON；
+/// 解析失败返回一句话原因，界面直接显示，不再猜。
+pub fn parse_devices(text: &str) -> Result<Vec<RunTarget>, String> {
+    let start = text.find('[').ok_or("flutter devices 没有输出 JSON 列表")?;
+    let end = text.rfind(']').ok_or("flutter devices 的输出不完整")?;
+    if end < start {
+        return Err("flutter devices 的输出不完整".to_string());
+    }
+    let list: Vec<ProbeDevice> = serde_json::from_str(&text[start..=end])
+        .map_err(|error| format!("无法解析 flutter devices 的输出：{error}"))?;
+    let mut out: Vec<RunTarget> = Vec::new();
+    for device in list {
+        if !device.supported || device.id.trim().is_empty() {
+            continue;
+        }
+        if out.iter().any(|known| known.id == device.id) {
+            continue;
+        }
+        let name = if device.name.trim().is_empty() {
+            device.id.clone()
+        } else {
+            device.name.clone()
+        };
+        out.push(RunTarget {
+            kind: kind_of(&device.target_platform, &device.platform_type),
+            id: device.id,
+            name,
+        });
+    }
+    Ok(out)
+}
+
+fn kind_of(target_platform: &str, platform_type: &str) -> RunTargetKind {
+    let target = target_platform.to_ascii_lowercase();
+    if target.starts_with("android") {
+        return RunTargetKind::Android;
+    }
+    if target.starts_with("web") {
+        return RunTargetKind::Web;
+    }
+    if target.starts_with("windows") {
+        return RunTargetKind::Windows;
+    }
+    // targetPlatform 缺字段时退回 platformType
+    match platform_type {
+        "web" => RunTargetKind::Web,
+        "mobile" => RunTargetKind::Android,
+        "desktop" if cfg!(windows) => RunTargetKind::Windows,
+        _ => RunTargetKind::Other,
+    }
+}
+
 /// 一个被管理的工程。
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -124,6 +293,9 @@ pub struct Project {
     pub child_count: usize,
     /// 目标平台（仅 Flutter 有意义，按平台宿主目录扫出来）。
     pub platforms: FlutterPlatforms,
+    /// 「运行」用的目标（仅 Flutter 有意义）：`flutter run -d <id>` 里的 `<id>`。
+    /// 没有就是还没定，界面让用户先选，命令也不带 `-d`。
+    pub run_target: Option<RunTarget>,
 }
 
 impl Project {
@@ -153,6 +325,25 @@ impl Project {
                 .unwrap_or(false),
             None => self.kind == ProjectKind::Android,
         }
+    }
+
+    /// 这个动作在这个工程上是否真的要用 adb。
+    ///
+    /// `flutter run -d windows` / `-d chrome` 是本机进程，不碰 adb：
+    /// 纯桌面或 Web 的 Flutter 工程不该因为没装 adb 就被锁住「运行」，
+    /// 也不该去和设备车道抢位。
+    pub fn action_needs_device(&self, action: TaskAction) -> bool {
+        if !action.needs_device() {
+            return false;
+        }
+        if action == TaskAction::FlutterRun && self.kind == ProjectKind::Flutter {
+            return match &self.run_target {
+                Some(target) => target.kind == RunTargetKind::Android,
+                // 还没定目标时按保守处理：可能要去连真机
+                None => true,
+            };
+        }
+        true
     }
 }
 
@@ -579,7 +770,16 @@ pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Pa
             let args: Vec<String> = match action {
                 TaskAction::FlutterPubGet => vec!["pub".into(), "get".into()],
                 TaskAction::FlutterClean => vec!["clean".into()],
-                TaskAction::FlutterRun => vec!["run".into()],
+                TaskAction::FlutterRun => {
+                    // 带上目标：不带 `-d` 时设备多于一台，flutter 会问「选哪个」，
+                    // 而 TaskDeck 的 stdin 是空的，那个提问会一直挂着。
+                    let mut run = vec!["run".to_string()];
+                    if let Some(target) = &project.run_target {
+                        run.push("-d".to_string());
+                        run.push(target.id.clone());
+                    }
+                    run
+                }
                 TaskAction::FlutterApk => vec!["build".into(), "apk".into()],
                 TaskAction::FlutterWeb => vec!["build".into(), "web".into()],
                 TaskAction::FlutterWindows => vec!["build".into(), "windows".into()],
@@ -621,12 +821,14 @@ mod tests {
             implicit: false,
             child_count: 0,
             platforms: FlutterPlatforms::default(),
+            run_target: None,
         }
     }
 
     fn flutter_with(platforms: FlutterPlatforms) -> Project {
         let mut demo = project(ProjectKind::Flutter, None);
         demo.platforms = platforms;
+        demo.run_target = default_run_target(platforms);
         demo
     }
 
@@ -894,5 +1096,136 @@ mod tests {
                 .program
                 .contains("SDK")
         );
+    }
+
+    #[test]
+    fn flutter_run_pins_the_target_with_dash_d() {
+        let windows = flutter_with(FlutterPlatforms {
+            windows: true,
+            ..Default::default()
+        });
+        let command = invocation_with(&windows, TaskAction::FlutterRun, None).display();
+        assert!(command.ends_with("run -d windows"), "{command}");
+
+        let mut android = flutter_with(FlutterPlatforms {
+            android: true,
+            ..Default::default()
+        });
+        android.run_target = Some(RunTarget::new("R58M12ABCDE", "SM-G991B", RunTargetKind::Android));
+        let command = invocation_with(&android, TaskAction::FlutterRun, None).display();
+        assert!(command.ends_with("run -d R58M12ABCDE"), "{command}");
+
+        // 没定目标就保持裸跑，不瞎猜一个设备
+        android.run_target = None;
+        let command = invocation_with(&android, TaskAction::FlutterRun, None).display();
+        assert!(command.ends_with(" run"), "{command}");
+    }
+
+    #[test]
+    fn only_an_android_target_needs_adb() {
+        let mut desktop = flutter_with(FlutterPlatforms {
+            windows: true,
+            web: true,
+            android: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            desktop.run_target.as_ref().map(|t| t.id.as_str()),
+            Some("windows"),
+            "桌面优先"
+        );
+        assert!(
+            !desktop.action_needs_device(TaskAction::FlutterRun),
+            "-d windows 是本机进程，不该卡在 adb 上"
+        );
+        assert!(desktop.action_needs_device(TaskAction::GradleInstallDebug));
+
+        desktop.run_target = Some(RunTarget::new("emulator-5554", "Pixel", RunTargetKind::Android));
+        assert!(desktop.action_needs_device(TaskAction::FlutterRun));
+
+        // 目标未定时保守地当成要设备
+        desktop.run_target = None;
+        assert!(desktop.action_needs_device(TaskAction::FlutterRun));
+    }
+
+    #[test]
+    fn default_target_follows_windows_then_web() {
+        let windows_only = FlutterPlatforms {
+            windows: true,
+            ..Default::default()
+        };
+        assert_eq!(default_run_target(windows_only).map(|t| t.id), Some("windows".into()));
+
+        let web_only = FlutterPlatforms {
+            web: true,
+            ..Default::default()
+        };
+        assert_eq!(default_run_target(web_only).map(|t| t.id), Some("chrome".into()));
+
+        // 只有 android/ 时没有能静态确定的目标，等查询或用户挑
+        let android_only = FlutterPlatforms {
+            android: true,
+            ..Default::default()
+        };
+        assert!(default_run_target(android_only).is_none());
+    }
+
+    #[test]
+    fn saved_target_is_dropped_when_its_platform_is_gone() {
+        let android = flutter_with(FlutterPlatforms {
+            android: true,
+            ..Default::default()
+        });
+        assert!(resolve_target(&android, "windows").is_none(), "没有 windows/ 就别认它");
+        assert_eq!(
+            resolve_target(&android, "R58M12ABCDE").map(|t| t.kind),
+            Some(RunTargetKind::Android)
+        );
+
+        let web = flutter_with(FlutterPlatforms {
+            web: true,
+            ..Default::default()
+        });
+        assert!(resolve_target(&web, "chrome").is_some());
+        assert!(resolve_target(&web, "").is_none());
+    }
+
+    #[test]
+    fn devices_json_turns_into_targets() {
+        // 真机输出的形状：platformType 是 mobile/desktop/web，targetPlatform 才带系统
+        let text = r#"[
+          {"name":"Windows (desktop)","id":"windows","isSupported":true,
+           "targetPlatform":"windows-x64","emulator":false,"platformType":"desktop"},
+          {"name":"Chrome","id":"chrome","isSupported":true,
+           "targetPlatform":"web-javascript","emulator":false,"platformType":"web"},
+          {"name":"sdk gphone64 x86 64","id":"emulator-5554","isSupported":true,
+           "targetPlatform":"android-x64","emulator":true,"platformType":"mobile"},
+          {"name":"RN old phone","id":"R58M12ABCDE","isSupported":false,
+           "targetPlatform":"android-arm64","emulator":false,"platformType":"mobile"}
+        ]"#;
+        let targets = parse_devices(text).expect("要能解析");
+        let ids: Vec<&str> = targets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["windows", "chrome", "emulator-5554"]);
+        assert_eq!(targets[0].kind, RunTargetKind::Windows);
+        assert_eq!(targets[1].kind, RunTargetKind::Web);
+        assert_eq!(targets[2].kind, RunTargetKind::Android);
+        // isSupported:false 的设备（连接了但不支持）不列出来
+        assert!(!ids.contains(&"R58M12ABCDE"));
+    }
+
+    #[test]
+    fn device_parsing_survives_noise_and_reports_why_it_failed() {
+        let noisy = "Waiting for another flutter command to release the startup lock...\n[]";
+        assert!(parse_devices(noisy).expect("空列表也是结果").is_empty());
+        assert!(parse_devices("flutter: command not found").is_err());
+        assert!(parse_devices("[{\"id\":").is_err());
+    }
+
+    #[test]
+    fn long_device_ids_are_shortened_for_the_button() {
+        let long = RunTarget::new("emulator-5554-device-with-long-name", "x", RunTargetKind::Android);
+        assert_eq!(long.label(), "emulator-555…");
+        let short = RunTarget::new("windows", "Windows 桌面", RunTargetKind::Windows);
+        assert_eq!(short.label(), "windows");
     }
 }

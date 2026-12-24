@@ -21,6 +21,10 @@ pub struct SavedProject {
     /// 就把那个子目录记下来：以后候选变多也不会被改判成容器，按钮不会凭空消失。
     #[serde(default)]
     pub pin_root: Option<String>,
+    /// 这个工程「运行」时用的目标 id（`flutter run -d <id>`）。只存 id，
+    /// 名字和类别按当前平台目录重新解析，平台没了就作废。
+    #[serde(default)]
+    pub run_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +51,10 @@ pub struct Saved {
     /// 同时跑几个任务（设置页可调 1–4）。缺字段的旧配置按 2 读。
     #[serde(default = "default_parallel")]
     pub max_parallel: u32,
+    /// 选中 Flutter 工程时自动查一次 `flutter devices`。默认关：
+    /// 查询要起一个 Flutter 进程，不该在用户没要求时反复跑。
+    #[serde(default)]
+    pub query_flutter_devices: bool,
 }
 
 fn version() -> u32 {
@@ -77,6 +85,7 @@ impl Default for Saved {
             dotnet_path: None,
             recent_dirs: Vec::new(),
             max_parallel: default_parallel(),
+            query_flutter_devices: false,
         }
     }
 }
@@ -127,5 +136,33 @@ mod tests {
         let text = serde_json::to_string(&saved).expect("序列化");
         let back: Saved = serde_json::from_str(&text).expect("反序列化");
         assert_eq!(back.max_parallel, 3);
+    }
+
+    #[test]
+    fn run_target_and_device_query_round_trip() {
+        let mut saved = Saved::default();
+        saved.query_flutter_devices = true;
+        saved.projects.push(SavedProject {
+            path: "D:\\demo".to_string(),
+            name: "demo".to_string(),
+            module: None,
+            pin_root: None,
+            run_target: Some("windows".to_string()),
+        });
+        let text = serde_json::to_string(&saved).expect("序列化");
+        let back: Saved = serde_json::from_str(&text).expect("反序列化");
+        assert!(back.query_flutter_devices);
+        assert_eq!(back.projects[0].run_target.as_deref(), Some("windows"));
+    }
+
+    #[test]
+    fn old_project_entries_default_to_no_target() {
+        // 旧配置里没有 run_target / query_flutter_devices，不能让整份配置读不出来
+        let saved: Saved = serde_json::from_str(
+            r#"{"projects":[{"path":"D:\\demo","name":"demo"}]}"#,
+        )
+        .expect("旧配置要能读");
+        assert!(saved.projects[0].run_target.is_none());
+        assert!(!saved.query_flutter_devices);
     }
 }

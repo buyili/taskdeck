@@ -71,8 +71,8 @@ impl EnvReport {
         if project.kind == ProjectKind::Flutter && self.flutter.is_none() {
             out.push("未找到 Flutter SDK（flutter）".to_string());
         }
-        if mobile && self.adb.is_none() {
-            out.push("未找到 adb，安装与运行动作不可用".to_string());
+        if mobile && self.adb.is_none() && project.action_needs_device(crate::model::TaskAction::FlutterRun) {
+            out.push("未找到 adb，安装与真机运行动作不可用".to_string());
         }
         if project.kind == ProjectKind::DotNet && self.dotnet.is_none() {
             out.push("未找到 .NET SDK（dotnet），C# 工程无法编译".to_string());
@@ -97,7 +97,7 @@ impl EnvReport {
             ProjectKind::Rust => self.cargo.is_some(),
             ProjectKind::Unknown => false,
         };
-        base && (!action.needs_device() || self.adb.is_some())
+        base && (!project.action_needs_device(action) || self.adb.is_some())
     }
 }
 
@@ -565,6 +565,7 @@ mod tests {
             implicit: false,
             child_count: 0,
             platforms: crate::model::FlutterPlatforms::default(),
+            run_target: None,
         }
     }
 
@@ -586,5 +587,41 @@ mod tests {
         assert!(report.ready(&project, crate::model::TaskAction::CargoBuildDebug));
         // 运行是本地进程，不需要 adb
         assert!(report.ready(&project, crate::model::TaskAction::CargoRun));
+    }
+
+    #[test]
+    fn desktop_flutter_run_does_not_wait_for_adb() {
+        let mut project = rust_project();
+        project.kind = ProjectKind::Flutter;
+        project.entry = None;
+        project.platforms = crate::model::FlutterPlatforms {
+            android: true,
+            windows: true,
+            ..Default::default()
+        };
+        project.run_target = crate::model::default_run_target(project.platforms);
+        let report = EnvReport {
+            flutter: Some(PathBuf::from("C:\\flutter\\bin\\flutter.bat")),
+            ..Default::default()
+        };
+        // 没装 adb，但目标是 -d windows：运行照样能点，也不再提示 adb
+        assert!(report.ready(&project, crate::model::TaskAction::FlutterRun));
+        assert!(
+            !report.warnings(&project).iter().any(|warning| warning.contains("adb")),
+            "桌面目标不该报 adb：{:?}",
+            report.warnings(&project)
+        );
+
+        // 换成真机目标就回到「要 adb」
+        project.run_target = Some(crate::model::RunTarget::new(
+            "emulator-5554",
+            "Pixel",
+            crate::model::RunTargetKind::Android,
+        ));
+        assert!(!report.ready(&project, crate::model::TaskAction::FlutterRun));
+        assert!(report
+            .warnings(&project)
+            .iter()
+            .any(|warning| warning.contains("adb")));
     }
 }

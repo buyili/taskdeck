@@ -30,6 +30,9 @@ const LOG_LIMIT: usize = 5000;
 const MIN_JOB_LOG: usize = 600;
 /// 中止后等待退出事件的兜底时长。
 const ABORT_TIMEOUT: Duration = Duration::from_secs(4);
+/// `flutter devices --machine` 最多等多久：它可能被 Flutter 的启动锁挡住，
+/// 等下去只会一直转圈，超时就杀掉进程、退回静态目标。
+const DEVICE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 更新检查的界面状态。
 enum UpdateUi {
@@ -79,11 +82,22 @@ struct Job {
     id: u64,
     project: String,
     action: TaskAction,
+    /// 这个任务是不是真的占着设备（`flutter run -d windows` 就不占）。
+    device: bool,
     pid: u32,
     started: Instant,
     rx: Receiver<RunEvent>,
     /// 已发出中止请求的时刻；`None` 表示还在正常跑。
     stopping: Option<Instant>,
+}
+
+/// 一次 `flutter devices --machine` 查询：和任务一样是子进程 + 输出通道，
+/// 但不进队列、不占车道、不显示「运行中」，只更新设备缓存。
+struct DeviceProbe {
+    pid: u32,
+    started: Instant,
+    rx: Receiver<RunEvent>,
+    lines: Vec<String>,
 }
 
 pub struct TaskDeck {
@@ -142,6 +156,16 @@ pub struct TaskDeck {
     rename_open: bool,
     rename_name: String,
     rename_index: Option<usize>,
+    /// 正在跑的 `flutter devices` 查询；同一时刻只允许一个。
+    device_probe: Option<DeviceProbe>,
+    /// 上次查询到的设备目标（windows / chrome / 真机 serial …）。
+    devices: Vec<model::RunTarget>,
+    /// 查询结果的一句话说明：查到几个，或者为什么没查到。
+    devices_note: String,
+    /// 选中 Flutter 工程时是否自动查一次设备；默认关，设置页可开。
+    query_devices: bool,
+    /// 已经自动查过的工程 id：切来切去不重复起 Flutter 进程。
+    auto_queried: Option<String>,
 }
 
 /// 左栏树展开后的一行。
@@ -290,11 +314,20 @@ impl TaskDeck {
             rename_open: false,
             rename_name: String::new(),
             rename_index: None,
+            device_probe: None,
+            devices: Vec::new(),
+            devices_note: String::new(),
+            query_devices: saved.query_flutter_devices,
+            auto_queried: None,
         };
         for record in saved.projects {
             let path = PathBuf::from(&record.path);
             let pin = record.pin_root.as_deref().map(PathBuf::from);
-            let built = build_tree(path, record.name, record.module, pin);
+            let mut built = build_tree(path, record.name, record.module, pin);
+            // 配置里记着的目标要按当前平台重新认一遍：windows/ 被删了就不能再带 -d windows
+            if let Some(id) = record.run_target.as_deref() {
+                built.parent.run_target = model::resolve_target(&built.parent, id);
+            }
             app.insert_built(built);
         }
         app.selected = saved
@@ -380,6 +413,8 @@ impl TaskDeck {
         let Some(old) = self.projects.get(anchor).cloned() else {
             return;
         };
+        // 重新识别会把目标重置成默认值：用户选过的（真机 serial 尤其）要接着用
+        let keep_target = old.run_target.as_ref().map(|target| target.id.clone());
         let mut drop: Vec<usize> = vec![anchor];
         for (i, p) in self.projects.iter().enumerate() {
             if p.parent.as_deref() == Some(old.id.as_str()) && p.implicit {
@@ -397,6 +432,9 @@ impl TaskDeck {
         }
         let kept = old.id.clone();
         self.insert_built_at(anchor, built);
+        if let (Some(id), Some(project)) = (keep_target, self.projects.get_mut(anchor)) {
+            project.run_target = model::resolve_target(project, &id);
+        }
         self.selected = self.projects.iter().position(|p| p.id == kept).or(Some(anchor));
     }
 
@@ -495,6 +533,7 @@ impl TaskDeck {
                     } else {
                         None
                     },
+                    run_target: p.run_target.as_ref().map(|target| target.id.clone()),
                 })
                 .collect(),
             left_width: self.left_width,
@@ -514,6 +553,7 @@ impl TaskDeck {
                 .map(|dir| dir.display().to_string())
                 .collect(),
             max_parallel: self.parallel_limit as u32,
+            query_flutter_devices: self.query_devices,
         };
         store::save(&saved);
     }
@@ -610,7 +650,9 @@ impl TaskDeck {
     fn active_candidates(&self) -> Vec<Candidate> {
         self.jobs
             .iter()
-            .map(|job| Candidate::new(job.project.clone(), job.action))
+            .map(|job| {
+                Candidate::new(job.project.clone(), job.action).needs_device(job.device)
+            })
             .collect()
     }
 
@@ -636,7 +678,13 @@ impl TaskDeck {
                 return;
             }
         }
-        let candidate = Candidate::new(project.id.clone(), action);
+        // 没有目标就不知道往哪跑，先让用户在「运行目标」里挑一个
+        if action == TaskAction::FlutterRun && project.run_target.is_none() {
+            self.status_line = "先选运行目标：点「刷新设备」列出设备，或在上面的下拉里挑一个".to_string();
+            return;
+        }
+        let candidate = Candidate::new(project.id.clone(), action)
+            .needs_device(project.action_needs_device(action));
         if !schedule::accepts(
             &self.active_candidates(),
             &self.queued_candidates(),
@@ -706,6 +754,7 @@ impl TaskDeck {
             id: job,
             project: candidate.project.clone(),
             action: candidate.action,
+            device: candidate.device,
             pid,
             started: Instant::now(),
             rx,
@@ -896,6 +945,7 @@ impl TaskDeck {
 
     fn poll(&mut self) {
         self.poll_incoming();
+        self.poll_devices();
         self.settle_stopping();
 
         // 先把所有任务的管道收干、收进临时表，再统一入账：
@@ -924,6 +974,179 @@ impl TaskDeck {
         for (job, code) in exits {
             self.finish_job(job, code);
         }
+    }
+
+    // ---------- Flutter 运行目标 ----------
+
+    /// 目标下拉里能选的东西：静态目标（windows / chrome）加上次查到的设备。
+    fn target_options(&self, project: &Project) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        // 还没选目标时先给一个占位项，否则下拉会显示成空白
+        if project.run_target.is_none() {
+            out.push((String::new(), "请选择目标".to_string()));
+        }
+        out.extend(
+            model::static_targets(project.platforms)
+                .into_iter()
+                .map(|target| (target.id.clone(), target.name.clone())),
+        );
+        for device in &self.devices {
+            // 只列这个工程真的跑得起来的：没有 web/ 就别给 Chrome
+            if !model::target_fits(project.platforms, device.kind) {
+                continue;
+            }
+            if out.iter().any(|(id, _)| id == &device.id) {
+                continue;
+            }
+            out.push((device.id.clone(), device.name.clone()));
+        }
+        // 记住过、这次没查到的（拔了线的真机）也要留在列表里，否则下拉会显示成别的值
+        if let Some(current) = &project.run_target {
+            if !out.iter().any(|(id, _)| id == &current.id) {
+                out.push((current.id.clone(), format!("{}（未检测到）", current.name)));
+            }
+        }
+        if out.is_empty() {
+            out.push((String::new(), "未检测到目标".to_string()));
+        }
+        out
+    }
+
+    /// 换运行目标：解析成目标对象再写配置；平台已经不支持的当没选。
+    fn set_run_target(&mut self, index: usize, id: &str) {
+        let Some(project) = self.projects.get(index) else {
+            return;
+        };
+        let target = model::resolve_target(project, id)
+            .or_else(|| self.devices.iter().find(|device| device.id == id).cloned());
+        let label = match &target {
+            Some(target) => target.name.clone(),
+            None => "未选择".to_string(),
+        };
+        self.projects[index].run_target = target;
+        self.status_line = format!("运行目标改为 {label}");
+        self.persist();
+    }
+
+    /// 起一次 `flutter devices --machine`。它不进队列、不占车道：不构建，只问一句有什么设备。
+    fn begin_device_probe(&mut self, index: usize) {
+        if self.device_probe.is_some() {
+            return;
+        }
+        let Some(project) = self.projects.get(index).cloned() else {
+            return;
+        };
+        if project.kind != ProjectKind::Flutter {
+            self.devices_note = "只有 Flutter 工程需要查运行设备".to_string();
+            return;
+        }
+        let Some(flutter) = self
+            .env
+            .get(&project.id)
+            .and_then(|report| report.flutter.clone())
+        else {
+            self.devices_note =
+                "未找到 flutter，查不了设备；在 PATH 里配好 Flutter SDK 后重启".to_string();
+            return;
+        };
+        let (program, args) = if cfg!(windows) {
+            (
+                "cmd".to_string(),
+                vec![
+                    "/c".to_string(),
+                    flutter.display().to_string(),
+                    "devices".to_string(),
+                    "--machine".to_string(),
+                ],
+            )
+        } else {
+            (
+                flutter.display().to_string(),
+                vec!["devices".to_string(), "--machine".to_string()],
+            )
+        };
+        match runner::start(&program, &args, &project.build_root) {
+            Ok((pid, rx)) => {
+                self.device_probe = Some(DeviceProbe {
+                    pid,
+                    started: Instant::now(),
+                    rx,
+                    lines: Vec::new(),
+                });
+                self.devices_note = "正在查询 flutter devices…".to_string();
+            }
+            Err(error) => self.devices_note = format!("无法启动 flutter devices：{error}"),
+        }
+    }
+
+    /// 收查询结果。超时或失败都只留一句话说明，绝不影响手动选目标。
+    fn poll_devices(&mut self) {
+        let Some(mut probe) = self.device_probe.take() else {
+            return;
+        };
+        let mut exit = None;
+        for event in probe.rx.try_iter() {
+            match event {
+                RunEvent::Line(line) => probe.lines.push(line),
+                RunEvent::Exit(code) => exit = Some(code),
+            }
+        }
+        // 被别的 flutter 命令占着启动锁时它会一直等，等到这里就杀进程、退回静态目标
+        if exit.is_none() && probe.started.elapsed() > DEVICE_PROBE_TIMEOUT {
+            runner::stop(probe.pid);
+            self.devices_note = format!(
+                "查询超过 {}s 没结果，先放弃（可能被另一个 flutter 命令占着锁），稍后再点刷新",
+                DEVICE_PROBE_TIMEOUT.as_secs()
+            );
+            return;
+        }
+        match exit {
+            None => self.device_probe = Some(probe),
+            Some(code) => {
+                let text = probe.lines.join("\n");
+                match model::parse_devices(&text) {
+                    Ok(devices) => {
+                        let count = devices.len();
+                        self.devices = devices;
+                        self.devices_note = if count == 0 {
+                            "flutter devices 没有列出设备".to_string()
+                        } else {
+                            // 报设备数而不是可用目标数：能不能跑还得看这个工程启用了哪些平台
+                            format!("查到 {count} 个设备，下拉里只列这个工程跑得起来的")
+                        };
+                    }
+                    Err(error) => {
+                        self.devices_note = if code == Some(0) {
+                            error
+                        } else {
+                            format!(
+                                "flutter devices 退出码 {}：{error}",
+                                code.map(|code| code.to_string())
+                                    .unwrap_or_else(|| "-".to_string())
+                            )
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// 设置里开了自动查询时，选中一个 Flutter 工程就查一次；同一工程只自动查一次。
+    fn maybe_auto_query(&mut self, index: usize) {
+        if !self.query_devices || self.device_probe.is_some() {
+            return;
+        }
+        let Some(project) = self.projects.get(index) else {
+            return;
+        };
+        if project.kind != ProjectKind::Flutter || !project.platforms.mobile_or_desktop_here() {
+            return;
+        }
+        if self.auto_queried.as_deref() == Some(project.id.as_str()) {
+            return;
+        }
+        self.auto_queried = Some(project.id.clone());
+        self.begin_device_probe(index);
     }
 
     /// 工程短名：优先用启动时记下的，其次现查工程列表，最后退回路径末段。
@@ -1444,7 +1667,8 @@ impl TaskDeck {
             });
             return;
         };
-        let Some(project) = self.projects.get(index).cloned() else {
+        self.maybe_auto_query(index);
+        let Some(mut project) = self.projects.get(index).cloned() else {
             return;
         };
         let container = project.is_container();
@@ -1565,10 +1789,39 @@ impl TaskDeck {
                     });
                 }
 
+                // 「运行」的目标：按钮上写「运行 · windows」，命令里带 -d windows。
+                // 只有一个静态目标时也留着这一行，用户能看到命令到底跑在哪。
+                if project.kind == ProjectKind::Flutter
+                    && project.platforms.mobile_or_desktop_here()
+                {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("运行目标").text_sm().text_color(theme.muted_foreground);
+                        let options = self.target_options(&project);
+                        let mut value = project
+                            .run_target
+                            .as_ref()
+                            .map(|target| target.id.clone())
+                            .unwrap_or_default();
+                        if ui.select(&mut value, &options).small().changed() {
+                            self.set_run_target(index, &value);
+                            project.run_target = self.projects[index].run_target.clone();
+                        }
+                        if self.device_probe.is_some() {
+                            ui.text("查询中…").text_sm().text_color(theme.muted_foreground);
+                        } else if ui.button("刷新设备").small().outline().clicked() {
+                            self.begin_device_probe(index);
+                        }
+                    });
+                    if !self.devices_note.is_empty() {
+                        ui.text(self.devices_note.clone())
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
+                }
+
                 if !project.note.is_empty() {
                     ui.text(project.note.clone()).text_sm().text_color(theme.warning);
                 }
-
                 if project.kind == ProjectKind::Unknown {
                     ui.text("无法识别该工程").text_color(theme.danger);
                     if ui.button("重新识别").small().clicked() {
@@ -1609,20 +1862,35 @@ impl TaskDeck {
                     ui.text(group).text_sm().text_color(theme.muted_foreground);
                     ui.flow().w_fill().gap(6).children(|ui| {
                         for action in actions.iter().filter(|a| a.group() == group) {
-                            let ready = report
-                                .as_ref()
-                                .map(|report| report.ready(&project, *action))
-                                .unwrap_or(false);
+                            // 没定目标就不知道该往哪跑，按钮先置灰，理由写在 tooltip 里
+                            let missing_target = *action == model::TaskAction::FlutterRun
+                                && project.run_target.is_none();
+                            let ready = !missing_target
+                                && report
+                                    .as_ref()
+                                    .map(|report| report.ready(&project, *action))
+                                    .unwrap_or(false);
                             let disabled = !ready || running_here;
                             let invocation =
                                 model::invocation_with(&project, *action, self.dotnet_path.as_deref());
                             // 桌面目标还要 VS 的 C++ 工具链，环境检测里没查这一项，
                             // 就在按钮上先说清楚，免得点了才发现构建不了。
-                            let mut tooltip = if *action == model::TaskAction::FlutterWindows {
+                            let desktop = *action == model::TaskAction::FlutterWindows
+                                || (*action == model::TaskAction::FlutterRun
+                                    && project
+                                        .run_target
+                                        .as_ref()
+                                        .map(|target| target.kind == model::RunTargetKind::Windows)
+                                        .unwrap_or(false));
+                            let mut tooltip = if desktop {
                                 format!("{}（需要 Visual Studio 的 C++ 桌面开发工作负载）", invocation.display())
                             } else {
                                 invocation.display()
                             };
+                            if missing_target {
+                                tooltip = "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
+                                    .to_string();
+                            }
                             // 位置满了不是不能点，是点了排队——在按钮提示里说清楚
                             if running_here {
                                 tooltip.push_str("（该工程的任务正在运行）");
@@ -1632,8 +1900,15 @@ impl TaskDeck {
                                     self.parallel_limit
                                 ));
                             }
+                            // 按钮上直接写目标：`运行 · windows` / `运行 · R58M12A…`
+                            let label = match (&project.run_target, *action) {
+                                (Some(target), model::TaskAction::FlutterRun) => {
+                                    format!("运行 · {}", target.label())
+                                }
+                                _ => action.label().to_string(),
+                            };
                             if ui
-                                .button(action.label())
+                                .button(label)
                                 .disabled(disabled)
                                 .tooltip(tooltip)
                                 .clicked()
@@ -2052,6 +2327,7 @@ impl TaskDeck {
             self.dotnet_path.as_deref(),
             self.dark,
             self.parallel_limit,
+            self.query_devices,
             self.jobs.len(),
         )
     }
@@ -2149,6 +2425,19 @@ impl TaskDeck {
                         None => "跟随系统",
                     };
                     self.settings.notify(Level::Info, format!("主题改为 {label}"));
+                }
+                Action::SetQueryDevices(value) => {
+                    self.query_devices = value;
+                    // 关掉时清掉「已自动查过」，下次打开开关还能再查一轮
+                    self.auto_queried = None;
+                    self.persist();
+                    self.settings.snapshot.query_devices = value;
+                    let text = if value {
+                        "选中 Flutter 工程时自动查询设备"
+                    } else {
+                        "不再自动查询设备，「刷新设备」仍可手动查"
+                    };
+                    self.settings.notify(Level::Info, text);
                 }
                 Action::InstallMenu => self.apply_shell_menu(true),
                 Action::RemoveMenu => self.apply_shell_menu(false),
@@ -2683,6 +2972,10 @@ impl App for TaskDeck {
         if self.update_rx.is_some() {
             ui.request_repaint_after(update::POLL_INTERVAL);
         }
+        // 设备查询在后台跑：隔一小会儿看一次有没有结果
+        if self.device_probe.is_some() {
+            ui.request_repaint_after(Duration::from_millis(200));
+        }
     }
 }
 
@@ -2732,6 +3025,14 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
     };
     let parent_id = path.display().to_string().to_lowercase();
     let child_count = detect.children.len();
+    let platforms = detect.platforms;
+    // 默认目标跟着平台走：有 windows/ 就是 -d windows，其次 chrome；
+    // 只有 android/ 时留空，等用户从设备列表里挑。
+    let run_target = if detect.kind == ProjectKind::Flutter {
+        model::default_run_target(platforms)
+    } else {
+        None
+    };
     let parent = Project {
         id: parent_id.clone(),
         path,
@@ -2745,25 +3046,34 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
         parent: None,
         implicit: false,
         child_count,
-        platforms: detect.platforms,
+        platforms,
+        run_target,
     };
     let children = detect
         .children
         .into_iter()
-        .map(|child| Project {
-            id: child.root.display().to_string().to_lowercase(),
-            path: child.root.clone(),
-            build_root: child.root.clone(),
-            display_name: name_of_path(&child.root),
-            kind: child.kind,
-            module: child.modules.first().map(|m| m.name.clone()),
-            modules: child.modules,
-            entry: child.entry,
-            note: child.note,
-            parent: Some(parent_id.clone()),
-            implicit: true,
-            child_count: 0,
-            platforms: child.platforms,
+        .map(|child| {
+            let run_target = if child.kind == ProjectKind::Flutter {
+                model::default_run_target(child.platforms)
+            } else {
+                None
+            };
+            Project {
+                id: child.root.display().to_string().to_lowercase(),
+                path: child.root.clone(),
+                build_root: child.root.clone(),
+                display_name: name_of_path(&child.root),
+                kind: child.kind,
+                module: child.modules.first().map(|m| m.name.clone()),
+                modules: child.modules,
+                entry: child.entry,
+                note: child.note,
+                parent: Some(parent_id.clone()),
+                implicit: true,
+                child_count: 0,
+                platforms: child.platforms,
+                run_target,
+            }
         })
         .collect();
     Built { parent, children }
@@ -2952,6 +3262,7 @@ mod tests {
             implicit: parent.is_some(),
             child_count,
             platforms: FlutterPlatforms::default(),
+            run_target: None,
         }
     }
 
@@ -3042,6 +3353,7 @@ mod tests {
             id: 1,
             project: project.to_string(),
             action,
+            device: action.needs_device(),
             pid: 0,
             started: Instant::now(),
             rx,
@@ -3426,6 +3738,7 @@ mod tests {
                 implicit: false,
                 child_count: 0,
                 platforms: FlutterPlatforms::default(),
+                run_target: None,
             });
             ids.push(id);
         }

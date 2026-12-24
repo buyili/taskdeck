@@ -5,26 +5,38 @@
 //!   目录、Flutter 抢 `.dart_tool`、.NET 抢 `obj\bin`、Cargo 抢 `target\`，
 //!   并行只会互相踩。
 //! - 不同工程可以并行，上限由调用方给（默认 2）。
-//! - 需要设备的任务（install / run）走同一条车道：adb 只有一个，并发安装会抢设备、
-//!   `flutter run` 的日志也会混成一团。
+//! - 需要设备的任务（install / 真机 run）走同一条车道：adb 只有一个，并发安装会抢设备、
+//!   `flutter run` 的日志也会混成一团。`flutter run -d windows` 这类本机目标不进这条车道。
 //!
 //! 这里只有判断，不碰进程也不碰界面，所以能单测。
 
 use crate::model::TaskAction;
 
 /// 一个等着上车的任务：工程 id + 动作。
+///
+/// `device` 由调用方按「工程 + 动作 + 运行目标」算好：动作本身可能用设备，
+/// 但目标是桌面或浏览器时其实不用 adb。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub project: String,
     pub action: TaskAction,
+    pub device: bool,
 }
 
 impl Candidate {
+    /// 只按动作判断的保守构造：`GradleInstall*` 恒真，`FlutterRun` 当成可能用设备。
     pub fn new(project: impl Into<String>, action: TaskAction) -> Self {
         Candidate {
             project: project.into(),
             action,
+            device: action.needs_device(),
         }
+    }
+
+    /// 用工程的真实判定覆盖「要不要设备」，`app.rs` 派发时走这条。
+    pub fn needs_device(mut self, device: bool) -> Self {
+        self.device = device;
+        self
     }
 }
 
@@ -36,9 +48,7 @@ pub fn ready(active: &[Candidate], candidate: &Candidate, limit: usize) -> bool 
     if active.iter().any(|job| job.project == candidate.project) {
         return false;
     }
-    if candidate.action.needs_device()
-        && active.iter().any(|job| job.action.needs_device())
-    {
+    if candidate.device && active.iter().any(|job| job.device) {
         return false;
     }
     true
@@ -107,6 +117,30 @@ mod tests {
             ready(&active, &job("b", TaskAction::GradleDebug), 4),
             "纯编译不碰设备，可以并行"
         );
+    }
+
+    #[test]
+    fn a_desktop_run_does_not_take_the_device_lane() {
+        // -d windows / -d chrome 是本机进程：设备车道被 install 占着也能跑
+        let active = vec![job("a", TaskAction::GradleInstallDebug)];
+        let desktop_run = Candidate::new("b", TaskAction::FlutterRun).needs_device(false);
+        assert!(ready(&active, &desktop_run, 4));
+
+        let phone_run = Candidate::new("b", TaskAction::FlutterRun).needs_device(true);
+        assert!(!ready(&active, &phone_run, 4), "真机 run 还是要让位给 adb");
+
+        // 两台机器上的桌面 run 互不影响，但同一工程仍然只跑一个
+        let active = vec![Candidate::new("a", TaskAction::FlutterRun).needs_device(false)];
+        assert!(ready(
+            &active,
+            &Candidate::new("b", TaskAction::FlutterRun).needs_device(false),
+            4
+        ));
+        assert!(!ready(
+            &active,
+            &Candidate::new("a", TaskAction::FlutterClean),
+            4
+        ));
     }
 
     #[test]

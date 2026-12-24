@@ -91,6 +91,8 @@ pub struct Snapshot {
     pub debug: bool,
     pub theme: Option<bool>,
     pub parallel: usize,
+    /// 选中 Flutter 工程时自动查一次 `flutter devices`。
+    pub query_devices: bool,
     /// 正在跑的任务数，用来提示「调小不打断它们」。
     pub running: usize,
 }
@@ -116,6 +118,7 @@ impl Snapshot {
             debug: version::IS_DEBUG,
             theme: None,
             parallel: DEFAULT_PARALLEL,
+            query_devices: false,
             running: 0,
         }
     }
@@ -125,6 +128,7 @@ impl Snapshot {
         dotnet_override: Option<&Path>,
         theme: Option<bool>,
         parallel: usize,
+        query_devices: bool,
         running: usize,
     ) -> Self {
         let (dotnet_used, dotnet_sdk) = env::probe_dotnet(dotnet_override);
@@ -153,6 +157,7 @@ impl Snapshot {
             debug: version::IS_DEBUG,
             theme,
             parallel,
+            query_devices,
             running,
         }
     }
@@ -190,6 +195,8 @@ pub enum Action {
     ClearDotnet,
     SetParallel(usize),
     SetTheme(Option<bool>),
+    /// 选中 Flutter 工程时是否自动 `flutter devices`。
+    SetQueryDevices(bool),
     /// 安装 / 更新走同一条路：`shell_menu::install` 本身是幂等的。
     InstallMenu,
     RemoveMenu,
@@ -204,7 +211,11 @@ pub enum Action {
 /// 「恢复默认」按当前分类该做哪些事：集成和关于没有可恢复的项。
 pub fn reset_actions(tab: Tab) -> Vec<Action> {
     match tab {
-        Tab::Env => vec![Action::ClearDotnet, Action::SetParallel(DEFAULT_PARALLEL)],
+        Tab::Env => vec![
+            Action::ClearDotnet,
+            Action::SetParallel(DEFAULT_PARALLEL),
+            Action::SetQueryDevices(false),
+        ],
         Tab::Appearance => vec![Action::SetTheme(None)],
         Tab::Integration | Tab::About => Vec::new(),
     }
@@ -480,6 +491,21 @@ fn env_page(ui: &mut Ui<'_>, actions: &mut Vec<Action>, snapshot: &Snapshot) {
             Level::Warn,
         );
     }
+
+    ui.separator();
+    heading(ui, "Flutter 运行目标");
+    let mut query = snapshot.query_devices;
+    if ui
+        .switch(&mut query, "选中工程时自动查询设备（flutter devices）")
+        .changed()
+    {
+        actions.push(Action::SetQueryDevices(query));
+    }
+    hint(
+        ui,
+        "关掉也能在工程详情里点「刷新设备」按需查；查询最多等 15 秒，失败不影响手动选目标",
+        Level::Info,
+    );
 }
 
 fn candidate_row(
@@ -695,7 +721,11 @@ mod tests {
     fn reset_actions_only_touch_the_open_tab() {
         assert_eq!(
             reset_actions(Tab::Env),
-            vec![Action::ClearDotnet, Action::SetParallel(DEFAULT_PARALLEL)]
+            vec![
+                Action::ClearDotnet,
+                Action::SetParallel(DEFAULT_PARALLEL),
+                Action::SetQueryDevices(false)
+            ]
         );
         assert_eq!(reset_actions(Tab::Appearance), vec![Action::SetTheme(None)]);
         // 注册表和更新没有「默认值」可恢复，别给用户一个假按钮
@@ -714,6 +744,7 @@ mod tests {
     fn empty_snapshot_is_safe_to_render() {
         let snapshot = Snapshot::empty();
         assert_eq!(snapshot.parallel, DEFAULT_PARALLEL);
+        assert!(!snapshot.query_devices);
         assert!(snapshot.candidates.is_empty());
         assert!(!snapshot.dotnet_manual);
         // 工具链表固定四项，未探测时全是「未找到」

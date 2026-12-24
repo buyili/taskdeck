@@ -114,7 +114,7 @@ Cargo 工程的构建动作统一在工程根目录执行，不区分 bin / lib�
 
 ### 5.1 生成规则
 
-按钮组由三个条件决定：工程类型决定动作集合，模块能力裁剪动作，环境检测结果决定按钮可用性。按钮显示固定中文文案，悬浮提示显示完整命令行。动作集在代码中集中维护，新增动作只需增加一条模板记录。
+按钮组由三个条件决定：工程类型决定动作集合，模块能力裁剪动作，环境检测结果决定按钮可用性。按钮显示固定中文文案（Flutter 的「运行」会带上目标，如 `运行 · windows`），悬浮提示显示完整命令行。动作集在代码中集中维护，新增动作只需增加一条模板记录。
 
 ### 5.2 Android 动作
 
@@ -134,13 +134,23 @@ Flutter 的按钮组跟着**启用的目标平台**长：平台由工程根目�
 | --- | --- | --- | --- |
 | 获取依赖 | flutter pub get | 总是 | 修改 pubspec.yaml 后执行 |
 | 清理 | flutter clean | 总是 | 清理 build 与 .dart_tool |
-| 运行 | flutter run | 存在 android/、web/ 或 windows/ 之一 | 默认设备运行 |
+| 运行 | flutter run -d <目标> | 存在 android/、web/ 或 windows/ 之一 | 按钮上写「运行 · windows」，目标可切换（见 5.3.1） |
 | 编译 APK | flutter build apk | 存在 android/ | 默认 release，产物在 build/app/outputs/flutter-apk |
 | 编译 AAB | flutter build appbundle | 存在 android/ | 上架用，产物在 build/app/outputs/bundle/release |
 | 编译 Web | flutter build web | 存在 web/ | 产物在 build/web |
 | 编译 Windows | flutter build windows | 存在 windows/ | 产物在 build/windows/x64/runner/Release（旧版无 x64 层）；需 Visual Studio 的 C++ 桌面开发工作负载 |
 
 iOS / macOS / Linux 宿主目录只作为信息展示，不生成按钮（Windows 上构建不了），详情区平台一行注明「需要在对应系统上构建」。一个平台目录都没有时只保留依赖与清理，并在详情区提示先执行 `flutter create .`。
+
+#### 5.3.1 Flutter 运行目标
+
+「运行」始终带 `-d <目标>`：不带 `-d` 时设备多于一台，`flutter run` 会进交互式选择，而 TaskDeck 的子进程 stdin 是空的，那个提问会一直挂着。
+
+- 默认目标：`windows/` 存在就用 `-d windows`（唯一不依赖 adb、浏览器和模拟器的目标）；否则 `web/` 存在用 `-d chrome`；只有 `android/` 时留空，按钮置灰并提示先选目标。
+- 详情区「运行目标」下拉列出静态目标（`windows`、`chrome`）与 `flutter devices --machine` 查到的设备（真机 / 模拟器 serial），选中的值写进配置，重新识别工程后仍保留；平台目录被删掉的目标自动作废。
+- 「刷新设备」按需起一次 `flutter devices --machine`（`--machine` 输出 JSON，只取 id / name / targetPlatform / isSupported）。查询不进队列、不占设备车道，最多等 15 秒，超时杀进程并退回静态目标；`isSupported:false` 的设备不列出。
+- 设置页可开「选中工程时自动查询设备」，默认关：每个工程每次运行只自动查一次，手动「刷新设备」始终可用。
+- 只有目标是 Android 设备时才要求 adb、才走设备车道；`-d windows` / `-d chrome` 是本机进程，可以和 Gradle install 并行。
 
 ### 5.4 C#/.NET 与 Rust 动作
 
@@ -197,7 +207,7 @@ Windows 批处理入口统一经 `cmd.exe /c` 启动。标准输出与标准错�
 
 超过上限、或该工程已有任务在跑时，点击不拒绝而是进入先进先出队列，任务行显示排队位次并可取消排队；任一任务收口后自动从队首补位（队首被车道或工程互斥挡住时，跳过它先跑后面的，不整队阻塞）。
 
-需要设备的动作（安装 Debug/Release、Flutter 运行）走同一条车道：同一时刻只跑一个，避免并发 install 抢同一个 adb、`flutter run` 的日志互相污染。
+需要设备的动作（安装 Debug/Release、真机 `flutter run`）走同一条车道：同一时刻只跑一个，避免并发 install 抢同一个 adb、`flutter run` 的日志互相污染。`flutter run -d windows` / `-d chrome` 这类本机目标不占这条车道，只受工程互斥与并行上限约束。
 
 控制台按**工程**分栏：tab 是「全部」+ 每个出过输出的工程（按左栏顺序，同一工程跑多少次都是一个 tab）。点左栏工程、或在某工程上点动作按钮，控制台都自动切到该工程的输出；看着的工程被移除才回到「全部」，暂时没输出时停在该工程上并提示。
 
@@ -249,9 +259,10 @@ AC-07：工程路径含中文与空格时编译与安装均成功，日志无乱
 AC-08：每次任务生成独立日志文件，导出内容与界面显示一致。
 AC-09：带 `Cargo.toml` 的目录识别为 Rust，显示清理 / 编译 / 运行按钮；纯库工程（无 `src/main.rs`、无 bin）不出现运行按钮并说明原因。
 AC-10：左栏工程行右键出菜单，六项动作各自生效，移除必须经菜单确认不误删；设置里安装资源管理器右键菜单后（`HKCU\Software\Classes\*\shell`、`Directory\shell` 与 `Directory\Background\shell`），右键文件、文件夹、文件夹空白处都出现「用 TaskDeck 打开」，点击时已有窗口则加进列表并前置、无窗口则新起一个；文件夹直接用，文件落到它所在的工程目录；重复点同一工程不会出现第二条记录；移除菜单项后注册表键不残留。
+AC-11：Flutter 工程的「运行」按钮带目标（`运行 · windows`），实际命令为 `flutter run -d windows`；未装 adb 时桌面 / Web 目标仍可运行且不提示 adb；只有 `android/` 的工程在选定设备前按钮置灰并说明原因；移除 `windows/` 目录后重新识别，保存的 `windows` 目标自动作废。
 
 ## 11 后续规划
 
 V1.3：自定义命令面板、任务历史。
-V1.4：扩展 Node（package.json）工程类型，多设备选择。
+V1.4：扩展 Node（package.json）工程类型。
 远期：ADB 设备状态联动、只读查询流水线最近一次构建结果。

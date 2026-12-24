@@ -225,6 +225,7 @@ git push origin v0.4.1
 - 多模块 Android：解析 settings.gradle 的 include，按 `com.android.application` 标记可安装模块，界面可切换目标模块
 - 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行，再按启用的平台追加 编译 APK / 编译 AAB / 编译 Web / 编译 Windows）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release）、Rust（清理 / 编译 Debug / 编译 Release / 运行），Library 模块与库工程自动隐藏安装、运行类按钮
 - Flutter 平台检测：按根目录的平台宿主目录（`android/`、`web/`、`windows/`、`ios/`、`macos/`、`linux/`）判断工程启用了哪些目标，纯目录判断、不跑 `flutter config`，所以探测不会弹控制台窗口。没有 `android/` 就不给 APK / AAB 按钮（像 `flutter\adb-tools` 这种只做桌面的工程，之前会白给两个必然失败的按钮），有 `web/` 才给「编译 Web」、有 `windows/` 才给「编译 Windows」。iOS / macOS / Linux 只作信息展示并注明需要在对应系统上构建；一个宿主目录都没有时只留依赖与清理，提示先跑 `flutter create .`。产物按钮同样按平台分派：APK / AAB 目录、`build\web`、`build\windows\x64\runner\Release`（旧版没有 `x64` 那层时自动退回）
+- Flutter 运行目标：「运行」始终带 `-d`，按钮上直接写目标（`运行 · windows`），tooltip 是完整命令 `flutter run -d windows`。不带 `-d` 时设备多于一台，`flutter run` 会进交互式选择，而子进程的 stdin 是空的，那个提问会一直挂着。默认目标是 `windows`（唯一不依赖 adb、浏览器、模拟器的目标），其次 `chrome`；只有 `android/` 时留空、按钮置灰并提示先选目标。详情区的「运行目标」下拉列出静态目标与 `flutter devices --machine` 查到的真机 / 模拟器，选中值写进配置、重新识别后仍保留，平台目录被删掉的目标自动作废。「刷新设备」按需查询：后台子进程、不进队列、不占车道，15 秒超时杀进程退回静态目标，`isSupported:false` 的不列出；设置页可开「选中工程时自动查询设备」（默认关，每工程只自动查一次）。只有目标是 Android 设备时才要求 adb、才走设备车道，`-d windows` / `-d chrome` 可以和 Gradle install 并行
 - 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB、.NET SDK、cargo，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫。.NET 只看 `dotnet` 同根目录下有没有 `sdk\<版本>`，只有运行时（`shared\`）时按钮置灰并说明；Rust 先找 PATH 上的 `cargo`，找不到再退到 rustup 的 `%USERPROFILE%\.cargo\bin`（或 `CARGO_HOME\bin`），PATH 没刷新也能认出工具链
 - 设置：顶栏「设置」分四页——环境（dotnet 位置、工具链只读表、同时运行的任务数）、集成（资源管理器右键菜单、配置与日志路径）、外观（主题三态，与顶栏按钮同源）、关于（版本、安装方式、检查更新）。内容区固定高度、只有它滚动，候选再多底部按钮也不会被挤出窗口。改动即时生效，没有保存 / 取消；结果就地显示在按钮上方一行，关窗时回填状态栏。dotnet 可手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「跟随 PATH」改回自动。路径存在 `dotnet_path` 里，跟着配置文件走。同时运行的任务数（1–4）调高后排队任务立刻上车，调小不打断正在跑的，只在收口后按新上限补位
 - dotnet 候选列表：设置页直接列出环境里所有能找到的 `dotnet.exe`——`PATH` 的每个目录，加上 `Program Files`、`Program Files (x86)`、`%LOCALAPPDATA%\Microsoft\dotnet`、`DOTNET_ROOT`、`DOTNET_ROOT(x86)`。每条标出来源、SDK 版本（或多个版本）或「只有运行时」，有 SDK 的排前面，当前在用的标「当前」；点一下即切换，另有「重新扫描」。同一台机器上装了多个 .NET（比如用户目录下的 `~\.dotnet` 与 `C:\Program Files\dotnet`）时，不必知道路径也能挑到带 SDK 的那个
@@ -234,7 +235,7 @@ git push origin v0.4.1
 - 并行与队列：超出上限的任务按 FIFO 排队，同工程同动作不重复入队；任务收口后自动补位，队首被别的车道挡住时先跳过去跑后面的，排队中的任务可单独取消。安装/运行这类要抢 adb 的任务走全局单车道。并行时输出行带 `[工程名] ` 前缀，日志总预算按活跃任务数均分（单任务保底 600 行），避免一个刷屏的把别的挤没
 - 控制台按工程分栏：底部 tab 是「全部」+ 每个出过输出的工程（按左栏顺序，跑几次都是一个 tab），**点左栏工程或点它的动作按钮，控制台自动切到它的输出**，不用手动去 tab 里找；切到某工程时清空/复制只作用于它，且视角不跳走。tab 上直接带执行状态——跑着是已运行秒数、排队是位次、跑完是成功/失败/已中止（失败标红）。并行时「全部」里的行带 `[工程名] ` 前缀标明来源，只看单个工程时不加。顶栏常驻「运行 n/上限 · 排队 m」胶囊，满额时高亮，「全部中止」一次性结束所有任务并清空队列
 - 中止：`taskkill /T /F` 结束整棵进程树
-- 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题、常用工作区（`recent_dirs`）、dotnet 位置、同时运行的任务数
+- 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题、常用工作区（`recent_dirs`）、dotnet 位置、同时运行的任务数、每个工程的 Flutter 运行目标、是否自动查询设备
 - 快捷键：Ctrl+O 添加工程，F5 重新识别，Ctrl+L 清空控制台（看着某工程时只清它）
 - 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
 - 构建类型区分：标题与顶栏标注 Debug/Release，图标分两套（Debug 是橙色底），两套配置文件互不干扰
