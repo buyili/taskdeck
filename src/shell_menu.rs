@@ -237,6 +237,10 @@ fn add_value(key: &str, name: &str, data: &str) -> Result<(), String> {
 }
 
 /// 读一个命名值；键或值不存在返回 `None`。
+///
+/// 只给 `registry_roundtrip` 用（验证 `Icon` 是值而不是子键），所以只在测试构建里编进来，
+/// 正式产物里不留这个没人调的函数。
+#[cfg(test)]
 fn read_value(key: &str, name: &str) -> Option<String> {
     let (code, output) = run_reg(&["query", key, "/v", name]);
     if code != 0 {
@@ -253,6 +257,7 @@ fn read_value(key: &str, name: &str) -> Option<String> {
     None
 }
 
+/// 读一个子键的默认值；键不存在返回 `None`。
 /// 读一个子键的默认值；键或值不存在返回 `None`。
 fn read_default(key: &str) -> Option<String> {
     let (code, output) = run_reg(&["query", key, "/ve"]);
