@@ -962,6 +962,31 @@ impl TaskDeck {
             .collect()
     }
 
+    /// tab 上的执行状态：跑着报已运行秒数、排队的报位次、跑完报结果。
+    ///
+    /// 光靠 tab 名字看不出这个工程现在在干嘛，尤其并行时几路同时跑，
+    /// 想知道哪一路结束了、哪一路挂了，得扫一眼 tab 行就知道。
+    fn tab_status(&self, project: &str, theme: cpui::Theme) -> Option<(String, cpui::Color)> {
+        if let Some(job) = self.job_for(project) {
+            let elapsed = job.started.elapsed().as_secs();
+            return Some((format!("{elapsed}s"), theme.accent));
+        }
+        if let Some(ahead) = self.queue_position(project) {
+            let text = if ahead == 0 {
+                "排队".to_string()
+            } else {
+                format!("排队 +{ahead}")
+            };
+            return Some((text, theme.muted_foreground));
+        }
+        match self.outcome.get(project) {
+            Some(Outcome::Ok) => Some(("成功".to_string(), theme.success)),
+            Some(Outcome::Failed) => Some(("失败".to_string(), theme.danger)),
+            Some(Outcome::Aborted) => Some(("已中止".to_string(), theme.warning)),
+            None => None,
+        }
+    }
+
     /// 清空控制台：看着某个工程时只清它、并且留在它上面；看「全部」时全清。
     fn clear_logs(&mut self) {
         match &self.log_filter {
@@ -1739,8 +1764,22 @@ impl TaskDeck {
                         }
                         for (project, label) in &tabs {
                             let active = filter.as_deref() == Some(project.as_str());
-                            let button = ui.button(label.clone()).small();
-                            let button = if active { button.primary() } else { button.outline() };
+                            // tab 上带执行状态：跑着是秒数、排队是位次、跑完是结果
+                            let status = self.tab_status(project, theme);
+                            let text = match &status {
+                                Some((status, _)) => format!("{label} · {status}"),
+                                None => label.clone(),
+                            };
+                            let failed =
+                                matches!(self.outcome.get(project), Some(Outcome::Failed));
+                            let button = ui.button(text).small();
+                            let button = if active {
+                                button.primary()
+                            } else if failed {
+                                button.danger()
+                            } else {
+                                button.outline()
+                            };
                             if button.clicked() {
                                 self.log_filter = Some(project.clone());
                             }
@@ -3352,6 +3391,38 @@ mod tests {
             .any(|line| line.project.as_deref() == Some(android)));
         assert!(deck.logs.iter().any(|line| line.project.is_none()));
         assert_eq!(deck.log_filter, Some(easyhome.to_string()), "清完还停在原工程上");
+    }
+
+    #[test]
+    fn console_tabs_show_the_run_state() {
+        let theme = cpui::Theme::light();
+        let mut deck = demo_deck();
+        let easyhome = "d:\\repo\\easyhome";
+        assert!(deck.tab_status(easyhome, theme).is_none(), "没跑过就没有状态");
+
+        deck.outcome.insert(easyhome.to_string(), Outcome::Failed);
+        assert_eq!(deck.tab_status(easyhome, theme).unwrap().0, "失败");
+        deck.outcome.insert(easyhome.to_string(), Outcome::Ok);
+        assert_eq!(deck.tab_status(easyhome, theme).unwrap().0, "成功");
+        deck.outcome.insert(easyhome.to_string(), Outcome::Aborted);
+        assert_eq!(deck.tab_status(easyhome, theme).unwrap().0, "已中止");
+
+        // 排队中压过上次结果：现在没在跑，但也没轮到它
+        deck.queue
+            .push_back(Candidate::new(easyhome, TaskAction::GradleDebug));
+        assert!(
+            deck.tab_status(easyhome, theme).unwrap().0.starts_with("排队"),
+            "排队时先说排队"
+        );
+
+        // 真跑起来就报已运行秒数
+        let (_tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on(easyhome, TaskAction::GradleDebug, rx));
+        assert!(
+            deck.tab_status(easyhome, theme).unwrap().0.ends_with('s'),
+            "跑着报秒数"
+        );
     }
 
     #[test]
