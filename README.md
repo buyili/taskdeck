@@ -179,8 +179,8 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 ```powershell
 # 1. 先改 Cargo.toml 的 version，提交推送
 # 2. 打 tag 推上去，CI 自动构建并发布
-git tag v0.3.18
-git push origin v0.3.18
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 - tag 必须和 `Cargo.toml` 的版本一致，不一致时 workflow 会在第一步就失败，避免发出「版本号对不上」的包。
@@ -202,13 +202,15 @@ git push origin v0.3.18
 - 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行，再按启用的平台追加 编译 APK / 编译 AAB / 编译 Web / 编译 Windows）、C#/.NET（清理 / 编译 Debug / 编译 Release / 发布 Release）、Rust（清理 / 编译 Debug / 编译 Release / 运行），Library 模块与库工程自动隐藏安装、运行类按钮
 - Flutter 平台检测：按根目录的平台宿主目录（`android/`、`web/`、`windows/`、`ios/`、`macos/`、`linux/`）判断工程启用了哪些目标，纯目录判断、不跑 `flutter config`，所以探测不会弹控制台窗口。没有 `android/` 就不给 APK / AAB 按钮（像 `flutter\adb-tools` 这种只做桌面的工程，之前会白给两个必然失败的按钮），有 `web/` 才给「编译 Web」、有 `windows/` 才给「编译 Windows」。iOS / macOS / Linux 只作信息展示并注明需要在对应系统上构建；一个宿主目录都没有时只留依赖与清理，提示先跑 `flutter create .`。产物按钮同样按平台分派：APK / AAB 目录、`build\web`、`build\windows\x64\runner\Release`（旧版没有 `x64` 那层时自动退回）
 - 环境检测：Gradle Wrapper、JDK、Android SDK、Flutter、ADB、.NET SDK、cargo，缺失时按钮置灰并给出说明。找可执行文件靠扫 `PATH` + `PATHEXT`，**不起子进程**（以前用 `where.exe`，GUI 进程每查一个工具就闪一个控制台窗口）；结果按 `PATH|PATHEXT` 指纹缓存在进程内，切换工程不重扫。.NET 只看 `dotnet` 同根目录下有没有 `sdk\<版本>`，只有运行时（`shared\`）时按钮置灰并说明；Rust 先找 PATH 上的 `cargo`，找不到再退到 rustup 的 `%USERPROFILE%\.cargo\bin`（或 `CARGO_HOME\bin`），PATH 没刷新也能认出工具链
-- 设置：顶栏「设置」里可以手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「自动查找」改回按 PATH 找。路径存在 `dotnet_path` 里，跟着配置文件走
+- 设置：顶栏「设置」里可以手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「自动查找」改回按 PATH 找。路径存在 `dotnet_path` 里，跟着配置文件走。同一页还能调「同时运行的任务数」（1–4）：调高后排队任务立刻上车，调小不打断正在跑的，只在收口后按新上限补位
 - dotnet 候选列表：设置页直接列出环境里所有能找到的 `dotnet.exe`——`PATH` 的每个目录，加上 `Program Files`、`Program Files (x86)`、`%LOCALAPPDATA%\Microsoft\dotnet`、`DOTNET_ROOT`、`DOTNET_ROOT(x86)`。每条标出来源、SDK 版本（或多个版本）或「只有运行时」，有 SDK 的排前面，当前在用的标「当前」；点一下即切换，另有「重新扫描」。同一台机器上装了多个 .NET（比如用户目录下的 `~\.dotnet` 与 `C:\Program Files\dotnet`）时，不必知道路径也能挑到带 SDK 的那个
 - 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`、`dotnet build|publish|clean …`、`cargo build|clean|run …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
 - 产物：「产物」分组一键在资源管理器里打开输出目录——Android 按当前模块定位到 `build\outputs\apk\debug|release`，Flutter 打开 `build\app\outputs\flutter-apk` 与 `bundle\release`，C# 打开 `bin\Debug`、`bin\Release`（只有一层框架子目录时自动进到 `net8.0-…` 里，直接看到 exe），Rust 打开 `target\debug`、`target\release`。目录还没生成时退到最近的已存在上级并在状态行说明，不弹错误框
-- 单工程互斥：同一工程同一时间只跑一个任务，其他工程不受影响
+- 单工程互斥：同一工程同一时间只跑一个任务（Gradle 共用 `build\`、Cargo 共用 `target\`、Flutter 抢 `.dart_tool`，并行只会互相踩），不同工程可并行，上限默认 2 个、设置页可调 1–4
+- 并行与队列：超出上限的任务按 FIFO 排队，同工程同动作不重复入队；任务收口后自动补位，队首被别的车道挡住时先跳过去跑后面的，排队中的任务可单独取消。安装/运行这类要抢 adb 的任务走全局单车道。并行时输出行带 `[工程名] ` 前缀，日志总预算按活跃任务数均分（单任务保底 600 行），避免一个刷屏的把别的挤没
+- 控制台分栏：底部按任务分 tab（「全部」+ 每个跑过的任务），切到某个任务只看它的输出，清空/复制按当前 tab 生效；顶栏常驻「运行 n/上限 · 排队 m」胶囊，满额时高亮，「全部中止」一次性结束所有任务并清空队列
 - 中止：`taskkill /T /F` 结束整棵进程树
-- 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题、常用工作区（`recent_dirs`）
+- 持久化：`%APPDATA%\TaskDeck\config.json` 保存工程列表、选中模块、分栏尺寸、主题、常用工作区（`recent_dirs`）、dotnet 位置、同时运行的任务数
 - 快捷键：Ctrl+O 添加工程，F5 重新识别，Ctrl+L 清空输出
 - 图标与打包：多尺寸 ico 嵌入 exe 资源、窗口图标、版本信息；绿色 zip 与 NSIS 安装包一条命令产出
 - 构建类型区分：标题与顶栏标注 Debug/Release，两套配置文件互不干扰
