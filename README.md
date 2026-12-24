@@ -45,7 +45,8 @@ TaskDeck/
 │   ├── make-icon.ps1      源图 → icon.png + app.ico
 │   ├── make-folders.ps1   分组行图标 → folder-closed.png / folder-open.png
 │   ├── make-rust-icon.ps1 Rust 类型图标 → rust.png
-│   └── pack.ps1           构建 + 绿色 zip + setup.exe + sha256
+│   ├── pack.ps1           构建 + 绿色 zip + setup.exe + sha256
+│   └── clean-target.ps1   清理 target 里堆积的构建暂存目录
 └── src/
     ├── main.rs      程序入口、启动参数与窗口图标
     ├── app.rs       三栏布局、状态与交互
@@ -145,6 +146,15 @@ cargo run
 cargo build --release
 # 产物：target\release\taskdeck.exe
 ```
+
+每次构建都会在 `target\<profile>\build\<包>\<哈希>\` 下新开一份暂存目录，源码一改指纹就变、旧目录不再复用，只占空间（debug 下单个 `taskdeck.pdb` 就一百多 MB，堆几十个就是几个 GB）。攒多了跑一次：
+
+```powershell
+pwsh -File scripts\clean-target.ps1 -DryRun   # 先看能省多少，不动文件
+pwsh -File scripts\clean-target.ps1           # 每个包只留最新 1 个暂存目录
+```
+
+保留最新的那份，所以仍是增量编译；`-Incremental` 连增量缓存一起清，`-All` 等价 `cargo clean`。
 
 ## 打包
 
