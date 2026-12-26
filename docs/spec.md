@@ -136,10 +136,12 @@ Flutter 的按钮组跟着**启用的目标平台**长：平台由工程根目�
 | 获取依赖 | flutter pub get | 总是 | 修改 pubspec.yaml 后执行 |
 | 清理 | flutter clean | 总是 | 清理 build 与 .dart_tool |
 | 运行 | flutter run -d <目标> | 存在 android/、web/ 或 windows/ 之一 | 按钮上写「运行 · windows」，目标可切换（见 5.3.1） |
-| 编译 APK | flutter build apk | 存在 android/ | 默认 release，产物在 build/app/outputs/flutter-apk |
-| 编译 AAB | flutter build appbundle | 存在 android/ | 上架用，产物在 build/app/outputs/bundle/release |
-| 编译 Web | flutter build web | 存在 web/ | 产物在 build/web |
-| 编译 Windows | flutter build windows | 存在 windows/ | 产物在 build/windows/x64/runner/Release（旧版无 x64 层）；需 Visual Studio 的 C++ 桌面开发工作负载 |
+| 编译 APK | flutter build apk | 存在 android/ | 默认 release，产物在 build/app/outputs/flutter-apk（debug 与 release 的包同目录） |
+| 编译 AAB | flutter build appbundle | 存在 android/ | 上架用，产物在 build/app/outputs/bundle/release；调试包在 bundle/debug |
+| 编译 Web | flutter build web | 存在 web/ | 产物在 build/web，两种模式同目录 |
+| 编译 Windows | flutter build windows | 存在 windows/ | 产物在 build/windows/x64/runner/Release（旧版无 x64 层）；flutter run -d windows 落同层 …\runner\Debug；需 Visual Studio 的 C++ 桌面开发工作负载 |
+
+产物按钮跟着平台与构建模式走：目录真的分模式的地方成对给出（AAB 的 `bundle/debug`、`bundle/release`，Windows 的 `runner/Debug`、`runner/Release`），debug 与 release 写进同一目录的地方只留一枚并把模式写进文案（APK 的 `flutter-apk`、Web 的 `build/web`），不为凑对而给出两个指向同一目录的按钮。
 
 iOS / macOS / Linux 宿主目录只作为信息展示，不生成按钮（Windows 上构建不了），详情区平台一行注明「需要在对应系统上构建」。一个平台目录都没有时只保留依赖与清理，并在详情区提示先执行 `flutter create .`。
 
@@ -177,6 +179,8 @@ C#/.NET 的入口是唯一的 `.csproj`（没有就用 `.sln`）；Rust 统一�
 ### 5.6 产物定位
 
 任务成功且动作属于编译类时，从输出解析 `Built` 行得到产物路径，显示绝对路径与打开所在文件夹入口；解析失败不影响任务状态判定，只不显示产物信息。
+
+详情区「产物」分组按平台给出目录入口：Android 按当前模块定位到 `build/outputs/apk/debug|release`，Flutter 分 debug / release（APK 与 Web 两种模式同目录，各留一枚，见 5.3），C#/.NET 与 Rust 分 `Debug` / `Release`。目录还没生成时退到最近的已存在上级，在状态行说明。
 
 ## 6 环境检测
 

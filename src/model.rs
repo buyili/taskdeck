@@ -571,8 +571,11 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
         ProjectKind::Flutter => {
             let mut out = Vec::new();
             if project.platforms.android {
+                // `flutter build apk [--debug]` 两种模式的包都写进 flutter-apk 一个目录
+                // （`app-debug.apk` 与 `app-release.apk` 并排），拆成两枚按钮只会指向
+                // 同一处，就在这里把模式写进文案，只留一枚。
                 out.push(Artifact {
-                    label: "APK 目录",
+                    label: "APK 目录（含 debug 与 release）",
                     path: root
                         .join("build")
                         .join("app")
@@ -580,8 +583,19 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                         .join("flutter-apk"),
                     refine: false,
                 });
+                // AAB 按模式分目录，debug / release 各一枚。
                 out.push(Artifact {
-                    label: "AAB 目录",
+                    label: "AAB Debug 目录",
+                    path: root
+                        .join("build")
+                        .join("app")
+                        .join("outputs")
+                        .join("bundle")
+                        .join("debug"),
+                    refine: false,
+                });
+                out.push(Artifact {
+                    label: "AAB Release 目录",
                     path: root
                         .join("build")
                         .join("app")
@@ -592,6 +606,7 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                 });
             }
             if project.platforms.web {
+                // web 的 debug / release 都写在 build\web，没有模式子目录。
                 out.push(Artifact {
                     label: "Web 目录",
                     path: root.join("build").join("web"),
@@ -599,9 +614,16 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
                 });
             }
             if project.platforms.windows {
+                // `flutter run -d windows` 落 Debug，`flutter build windows` 落 Release，
+                // 两处只差模式的最后一层目录。
                 out.push(Artifact {
-                    label: "Windows 目录",
-                    path: flutter_windows_output(&root),
+                    label: "Windows Debug 目录",
+                    path: flutter_windows_output(&root, "Debug"),
+                    refine: false,
+                });
+                out.push(Artifact {
+                    label: "Windows Release 目录",
+                    path: flutter_windows_output(&root, "Release"),
                     refine: false,
                 });
             }
@@ -637,18 +659,21 @@ pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
 
 /// Flutter 桌面产物目录：新版多一层架构（`windows\x64\runner\Release`），
 /// 旧版没有那层。两边都不存在时给新版路径，等用户构建后再看。
-fn flutter_windows_output(root: &Path) -> PathBuf {
+///
+/// `mode` 是最后一层构建模式目录名：`flutter run -d windows` 落 `Debug`，
+/// `flutter build windows` 落 `Release`，其余规则两种模式一致。
+fn flutter_windows_output(root: &Path, mode: &str) -> PathBuf {
     let x64 = root
         .join("build")
         .join("windows")
         .join("x64")
         .join("runner")
-        .join("Release");
+        .join(mode);
     let flat = root
         .join("build")
         .join("windows")
         .join("runner")
-        .join("Release");
+        .join(mode);
     if !x64.is_dir() && flat.is_dir() {
         flat
     } else {
@@ -999,13 +1024,18 @@ mod tests {
             windows: true,
             ..Default::default()
         });
-        let dirs: Vec<PathBuf> = artifacts_for(&windows).into_iter().map(|a| a.path).collect();
+        let artifacts = artifacts_for(&windows);
+        let dirs: Vec<PathBuf> = artifacts.iter().map(|a| a.path.clone()).collect();
+        let labels: Vec<&str> = artifacts.iter().map(|a| a.label).collect();
+        // Debug / Release 只差最后一层模式目录，两枚都带 x64 层
         assert_eq!(
             dirs,
-            vec![PathBuf::from(
-                "D:\\demo\\build\\windows\\x64\\runner\\Release"
-            )]
+            vec![
+                PathBuf::from("D:\\demo\\build\\windows\\x64\\runner\\Debug"),
+                PathBuf::from("D:\\demo\\build\\windows\\x64\\runner\\Release"),
+            ]
         );
+        assert_eq!(labels, vec!["Windows Debug 目录", "Windows Release 目录"]);
 
         let all = flutter_with(FlutterPlatforms {
             android: true,
@@ -1017,7 +1047,17 @@ mod tests {
             .into_iter()
             .map(|a| a.label)
             .collect();
-        assert_eq!(labels, vec!["APK 目录", "AAB 目录", "Web 目录", "Windows 目录"]);
+        assert_eq!(
+            labels,
+            vec![
+                "APK 目录（含 debug 与 release）",
+                "AAB Debug 目录",
+                "AAB Release 目录",
+                "Web 目录",
+                "Windows Debug 目录",
+                "Windows Release 目录",
+            ]
+        );
     }
 
     #[test]
