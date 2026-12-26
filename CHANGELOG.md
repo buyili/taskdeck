@@ -6,6 +6,8 @@ TaskDeck 各版本的变化。格式参照 [Keep a Changelog](https://keepachang
 
 ## [未发布]
 
+## [0.5.1] — 2026-12-26
+
 ### 新增
 
 - Flutter 产物按钮按 debug / release 拆分：目录真的分模式的平台成对给按钮（AAB 的 `bundle\debug` 与 `bundle\release`、Windows 的 `runner\Debug` 与 `runner\Release`，两枚共用同一套 `x64` / 平铺目录退回规则）；APK 与 Web 的两种模式写在同一目录，只留一枚并把模式写进文案。
