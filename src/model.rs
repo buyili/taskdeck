@@ -142,7 +142,11 @@ impl RunTarget {
 pub fn static_targets(platforms: FlutterPlatforms) -> Vec<RunTarget> {
     let mut out = Vec::new();
     if platforms.windows {
-        out.push(RunTarget::new("windows", "Windows 桌面", RunTargetKind::Windows));
+        out.push(RunTarget::new(
+            "windows",
+            "Windows 桌面",
+            RunTargetKind::Windows,
+        ));
     }
     if platforms.web {
         out.push(RunTarget::new("chrome", "Chrome", RunTargetKind::Web));
@@ -350,6 +354,7 @@ impl Project {
 /// 预设动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskAction {
+    Custom,
     GradleClean,
     GradleDebug,
     GradleRelease,
@@ -375,6 +380,7 @@ pub enum TaskAction {
 impl TaskAction {
     pub fn label(self) -> &'static str {
         match self {
+            TaskAction::Custom => "自定义命令",
             TaskAction::GradleClean => "清理",
             TaskAction::GradleDebug => "编译 Debug",
             TaskAction::GradleRelease => "编译 Release",
@@ -400,6 +406,7 @@ impl TaskAction {
 
     pub fn group(self) -> &'static str {
         match self {
+            TaskAction::Custom => "自定义命令",
             TaskAction::GradleClean
             | TaskAction::FlutterClean
             | TaskAction::FlutterPubGet
@@ -437,6 +444,67 @@ impl TaskAction {
     pub fn wants_terminal(self) -> bool {
         self.group() == "运行"
     }
+}
+
+/// 用户为单个工程配置的扩展命令。参数作为独立 argv 传递，不经过 shell。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CustomCommand {
+    pub id: u64,
+    pub label: String,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// 把界面里的参数文本拆成 argv；引号仅用于包含空格的单个参数，不做 shell 展开。
+pub fn parse_arguments(text: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                current.push('"');
+                started = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if quoted {
+        return Err("参数里的双引号没有闭合".to_string());
+    }
+    if started {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+pub fn format_arguments(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.chars().any(char::is_whitespace) || arg.contains('"') {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 const ANDROID_ACTIONS: &[TaskAction] = &[
@@ -529,7 +597,10 @@ pub fn refine_artifact(artifact: &Artifact) -> PathBuf {
         .map(|entry| entry.path())
         .collect();
     match dirs.len() {
-        1 => dirs.into_iter().next().unwrap_or_else(|| artifact.path.clone()),
+        1 => dirs
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| artifact.path.clone()),
         _ => artifact.path.clone(),
     }
 }
@@ -669,11 +740,7 @@ fn flutter_windows_output(root: &Path, mode: &str) -> PathBuf {
         .join("x64")
         .join("runner")
         .join(mode);
-    let flat = root
-        .join("build")
-        .join("windows")
-        .join("runner")
-        .join(mode);
+    let flat = root.join("build").join("windows").join("runner").join(mode);
     if !x64.is_dir() && flat.is_dir() {
         flat
     } else {
@@ -922,7 +989,10 @@ mod tests {
         for action in DOTNET_ACTIONS {
             assert!(!action.needs_device(), "{} 不该要求设备", action.label());
         }
-        assert_eq!(DOTNET_ACTIONS.len(), actions_for(&project(ProjectKind::DotNet, None)).len());
+        assert_eq!(
+            DOTNET_ACTIONS.len(),
+            actions_for(&project(ProjectKind::DotNet, None)).len()
+        );
     }
 
     #[test]
@@ -977,7 +1047,10 @@ mod tests {
         assert!(actions.contains(&TaskAction::FlutterApk));
         assert!(actions.contains(&TaskAction::FlutterAab));
         assert!(actions.contains(&TaskAction::FlutterRun));
-        assert!(!actions.contains(&TaskAction::FlutterWeb), "没有 web/ 不该有 Web 按钮");
+        assert!(
+            !actions.contains(&TaskAction::FlutterWeb),
+            "没有 web/ 不该有 Web 按钮"
+        );
         assert!(
             !actions.contains(&TaskAction::FlutterWindows),
             "没有 windows/ 不该有 Windows 按钮"
@@ -1002,7 +1075,10 @@ mod tests {
         });
         let actions = actions_for(&elsewhere);
         assert_eq!(actions, FLUTTER_COMMON.to_vec());
-        assert!(!actions.contains(&TaskAction::FlutterRun), "没设备可跑就不该给运行");
+        assert!(
+            !actions.contains(&TaskAction::FlutterRun),
+            "没设备可跑就不该给运行"
+        );
 
         // 连宿主目录都没有：同样只剩依赖与清理
         assert_eq!(
@@ -1043,10 +1119,7 @@ mod tests {
             windows: true,
             ..Default::default()
         });
-        let labels: Vec<&str> = artifacts_for(&all)
-            .into_iter()
-            .map(|a| a.label)
-            .collect();
+        let labels: Vec<&str> = artifacts_for(&all).into_iter().map(|a| a.label).collect();
         assert_eq!(
             labels,
             vec![
@@ -1194,7 +1267,11 @@ mod tests {
             android: true,
             ..Default::default()
         });
-        android.run_target = Some(RunTarget::new("R58M12ABCDE", "SM-G991B", RunTargetKind::Android));
+        android.run_target = Some(RunTarget::new(
+            "R58M12ABCDE",
+            "SM-G991B",
+            RunTargetKind::Android,
+        ));
         let command = invocation_with(&android, TaskAction::FlutterRun, None).display();
         assert!(command.ends_with("run -d R58M12ABCDE"), "{command}");
 
@@ -1251,7 +1328,11 @@ mod tests {
         );
         assert!(desktop.action_needs_device(TaskAction::GradleInstallDebug));
 
-        desktop.run_target = Some(RunTarget::new("emulator-5554", "Pixel", RunTargetKind::Android));
+        desktop.run_target = Some(RunTarget::new(
+            "emulator-5554",
+            "Pixel",
+            RunTargetKind::Android,
+        ));
         assert!(desktop.action_needs_device(TaskAction::FlutterRun));
 
         // 目标未定时保守地当成要设备
@@ -1265,13 +1346,19 @@ mod tests {
             windows: true,
             ..Default::default()
         };
-        assert_eq!(default_run_target(windows_only).map(|t| t.id), Some("windows".into()));
+        assert_eq!(
+            default_run_target(windows_only).map(|t| t.id),
+            Some("windows".into())
+        );
 
         let web_only = FlutterPlatforms {
             web: true,
             ..Default::default()
         };
-        assert_eq!(default_run_target(web_only).map(|t| t.id), Some("chrome".into()));
+        assert_eq!(
+            default_run_target(web_only).map(|t| t.id),
+            Some("chrome".into())
+        );
 
         // 只有 android/ 时没有能静态确定的目标，等查询或用户挑
         let android_only = FlutterPlatforms {
@@ -1287,7 +1374,10 @@ mod tests {
             android: true,
             ..Default::default()
         });
-        assert!(resolve_target(&android, "windows").is_none(), "没有 windows/ 就别认它");
+        assert!(
+            resolve_target(&android, "windows").is_none(),
+            "没有 windows/ 就别认它"
+        );
         assert_eq!(
             resolve_target(&android, "R58M12ABCDE").map(|t| t.kind),
             Some(RunTargetKind::Android)
@@ -1334,9 +1424,39 @@ mod tests {
 
     #[test]
     fn long_device_ids_are_shortened_for_the_button() {
-        let long = RunTarget::new("emulator-5554-device-with-long-name", "x", RunTargetKind::Android);
+        let long = RunTarget::new(
+            "emulator-5554-device-with-long-name",
+            "x",
+            RunTargetKind::Android,
+        );
         assert_eq!(long.label(), "emulator-555…");
         let short = RunTarget::new("windows", "Windows 桌面", RunTargetKind::Windows);
         assert_eq!(short.label(), "windows");
+    }
+}
+
+#[cfg(test)]
+mod custom_command_tests {
+    use super::*;
+
+    #[test]
+    fn custom_arguments_keep_quoted_groups_and_windows_paths() {
+        assert_eq!(
+            parse_arguments(r#"--name "sample app" "C:\Program Files\SDK""#).expect("解析参数"),
+            ["--name", "sample app", r"C:\Program Files\SDK"]
+        );
+        assert_eq!(
+            parse_arguments(&format_arguments(&[
+                "sample app".to_string(),
+                r"C:\tools\sdk".to_string(),
+            ]))
+            .expect("格式化后应可还原"),
+            ["sample app", r"C:\tools\sdk"]
+        );
+    }
+
+    #[test]
+    fn custom_argument_parser_rejects_unclosed_quotes() {
+        assert!(parse_arguments(r#"--name "unfinished"#).is_err());
     }
 }

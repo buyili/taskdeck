@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::install;
+use crate::model::CustomCommand;
 use crate::version;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +62,9 @@ pub struct Saved {
     /// 缺字段的旧配置按开读，这才是人们点「运行」期待的样子。
     #[serde(default = "default_run_in_terminal")]
     pub run_in_terminal: bool,
+    /// 按工程 id 保存的自定义动作；路径不在当前工程列表时会在下次保存时清理。
+    #[serde(default)]
+    pub custom_commands: std::collections::HashMap<String, Vec<CustomCommand>>,
 }
 
 fn version() -> u32 {
@@ -97,6 +101,7 @@ impl Default for Saved {
             max_parallel: default_parallel(),
             query_flutter_devices: false,
             run_in_terminal: default_run_in_terminal(),
+            custom_commands: std::collections::HashMap::new(),
         }
     }
 }
@@ -128,12 +133,14 @@ pub fn load() -> Saved {
     }
 }
 
-pub fn save(saved: &Saved) {
+pub fn save(saved: &Saved) -> Result<(), String> {
     let folder = dir();
-    let _ = std::fs::create_dir_all(&folder);
-    if let Ok(text) = serde_json::to_string_pretty(saved) {
-        let _ = std::fs::write(folder.join(version::config_file()), text);
-    }
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("无法创建配置目录 {}：{error}", folder.display()))?;
+    let text =
+        serde_json::to_string_pretty(saved).map_err(|error| format!("无法序列化配置：{error}"))?;
+    let path = folder.join(version::config_file());
+    std::fs::write(&path, text).map_err(|error| format!("无法保存配置 {}：{error}", path.display()))
 }
 
 #[cfg(test)]
@@ -182,12 +189,31 @@ mod tests {
     }
 
     #[test]
+    fn custom_commands_default_on_old_configs_and_round_trip() {
+        let old: Saved = serde_json::from_str(r#"{"projects":[]}"#).expect("旧配置要能读");
+        assert!(old.custom_commands.is_empty());
+
+        let mut saved = Saved::default();
+        saved.custom_commands.insert(
+            "D:\\demo".to_string(),
+            vec![CustomCommand {
+                id: 7,
+                label: "测试".to_string(),
+                program: "cargo".to_string(),
+                args: vec!["test".to_string()],
+            }],
+        );
+        let text = serde_json::to_string(&saved).expect("序列化");
+        let back: Saved = serde_json::from_str(&text).expect("反序列化");
+        assert_eq!(back.custom_commands, saved.custom_commands);
+    }
+
+    #[test]
     fn old_project_entries_default_to_no_target() {
         // 旧配置里没有 run_target / query_flutter_devices，不能让整份配置读不出来
-        let saved: Saved = serde_json::from_str(
-            r#"{"projects":[{"path":"D:\\demo","name":"demo"}]}"#,
-        )
-        .expect("旧配置要能读");
+        let saved: Saved =
+            serde_json::from_str(r#"{"projects":[{"path":"D:\\demo","name":"demo"}]}"#)
+                .expect("旧配置要能读");
         assert!(saved.projects[0].run_target.is_none());
         assert!(!saved.query_flutter_devices);
     }

@@ -20,6 +20,8 @@ use crate::model::TaskAction;
 pub struct Candidate {
     pub project: String,
     pub action: TaskAction,
+    /// 自定义命令的稳定 id；预设动作总是 None。
+    pub custom_id: Option<u64>,
     pub device: bool,
 }
 
@@ -29,7 +31,17 @@ impl Candidate {
         Candidate {
             project: project.into(),
             action,
+            custom_id: None,
             device: action.needs_device(),
+        }
+    }
+
+    pub fn custom(project: impl Into<String>, id: u64) -> Self {
+        Candidate {
+            project: project.into(),
+            action: TaskAction::Custom,
+            custom_id: Some(id),
+            device: false,
         }
     }
 
@@ -56,10 +68,11 @@ pub fn ready(active: &[Candidate], candidate: &Candidate, limit: usize) -> bool 
 
 /// 收不收这个候选：同工程同动作已在跑或在排队，就当重复点击，直接忽略。
 pub fn accepts(active: &[Candidate], queued: &[Candidate], candidate: &Candidate) -> bool {
-    !active
-        .iter()
-        .chain(queued.iter())
-        .any(|other| other.project == candidate.project && other.action == candidate.action)
+    !active.iter().chain(queued.iter()).any(|other| {
+        other.project == candidate.project
+            && other.action == candidate.action
+            && other.custom_id == candidate.custom_id
+    })
 }
 
 /// 从队列里挑下一个能跑的，返回它在队列里的下标。
@@ -91,7 +104,10 @@ mod tests {
         ];
         assert!(!ready(&active, &job("c", TaskAction::CargoBuildDebug), 2));
         assert!(ready(&active, &job("c", TaskAction::CargoBuildDebug), 3));
-        assert!(!ready(&[], &job("a", TaskAction::CargoBuildDebug), 0), "0 就是不许跑");
+        assert!(
+            !ready(&[], &job("a", TaskAction::CargoBuildDebug), 0),
+            "0 就是不许跑"
+        );
     }
 
     #[test]
@@ -147,11 +163,35 @@ mod tests {
     fn duplicates_are_rejected_against_running_and_queued() {
         let active = vec![job("a", TaskAction::GradleDebug)];
         let queued = vec![job("b", TaskAction::CargoBuildDebug)];
-        assert!(!accepts(&active, &queued, &job("a", TaskAction::GradleDebug)));
-        assert!(!accepts(&active, &queued, &job("b", TaskAction::CargoBuildDebug)));
+        assert!(!accepts(
+            &active,
+            &queued,
+            &job("a", TaskAction::GradleDebug)
+        ));
+        assert!(!accepts(
+            &active,
+            &queued,
+            &job("b", TaskAction::CargoBuildDebug)
+        ));
         // 同工程换个动作不算重复：clean 之后接着 build 是正常用法
-        assert!(accepts(&active, &queued, &job("a", TaskAction::GradleClean)));
-        assert!(accepts(&active, &queued, &job("c", TaskAction::GradleDebug)));
+        assert!(accepts(
+            &active,
+            &queued,
+            &job("a", TaskAction::GradleClean)
+        ));
+        assert!(accepts(
+            &active,
+            &queued,
+            &job("c", TaskAction::GradleDebug)
+        ));
+    }
+
+    #[test]
+    fn custom_actions_are_deduplicated_by_command_id() {
+        let first = Candidate::custom("a", 1);
+        let second = Candidate::custom("a", 2);
+        assert!(!accepts(&[], &[first.clone()], &first));
+        assert!(accepts(&[], &[first], &second));
     }
 
     #[test]

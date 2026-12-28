@@ -10,10 +10,11 @@ use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, IconName, Shor
 
 use crate::detector;
 use crate::env::EnvReport;
+use crate::history::{self, Entry as HistoryEntry, Outcome as HistoryOutcome};
 use crate::icons::KindIcons;
 use crate::install;
 use crate::instance;
-use crate::model::{self, Project, ProjectKind, TaskAction};
+use crate::model::{self, CustomCommand, Invocation, Project, ProjectKind, TaskAction};
 use crate::picker::{self, Picker};
 use crate::runner::{self, RunEvent};
 use crate::schedule::{self, Candidate};
@@ -45,7 +46,10 @@ enum UpdateUi {
     /// 正在下载安装包，附带进度文字。
     Downloading(String),
     /// 安装包已就位。
-    Ready { path: PathBuf, version: String },
+    Ready {
+        path: PathBuf,
+        version: String,
+    },
     Failed(String),
 }
 
@@ -81,14 +85,31 @@ struct Job {
     /// 递增序号：日志分流、「中止这一个」都按它认。
     id: u64,
     project: String,
+    project_name: String,
     action: TaskAction,
+    custom_id: Option<u64>,
+    action_label: String,
+    command: String,
     /// 这个任务是不是真的占着设备（`flutter run -d windows` 就不占）。
     device: bool,
     pid: u32,
     started: Instant,
+    started_at: u64,
+    history_id: u64,
+    history_path: PathBuf,
+    history_failed: bool,
     rx: Receiver<RunEvent>,
     /// 已发出中止请求的时刻；`None` 表示还在正常跑。
     stopping: Option<Instant>,
+}
+
+#[derive(Default)]
+struct CustomDialog {
+    project: Option<String>,
+    editing: Option<u64>,
+    label: String,
+    program: String,
+    arguments: String,
 }
 
 /// 一次 `flutter devices --machine` 查询：和任务一样是子进程 + 输出通道，
@@ -168,6 +189,12 @@ pub struct TaskDeck {
     run_in_terminal: bool,
     /// 已经自动查过的工程 id：切来切去不重复起 Flutter 进程。
     auto_queried: Option<String>,
+    custom_commands: HashMap<String, Vec<CustomCommand>>,
+    custom_dialog: CustomDialog,
+    custom_open: bool,
+    history: Vec<HistoryEntry>,
+    history_open: bool,
+    history_dir: PathBuf,
 }
 
 /// 左栏树展开后的一行。
@@ -248,7 +275,11 @@ fn row_menu(container: bool, implicit: bool, collapsed: bool, winc: bool) -> Vec
     ];
     if container {
         entries.push(RowMenuEntry {
-            label: if collapsed { "展开分组" } else { "折叠分组" },
+            label: if collapsed {
+                "展开分组"
+            } else {
+                "折叠分组"
+            },
             action: Some(RowAction::Toggle),
             danger: false,
             disabled: false,
@@ -322,6 +353,12 @@ impl TaskDeck {
             query_devices: saved.query_flutter_devices,
             run_in_terminal: saved.run_in_terminal,
             auto_queried: None,
+            custom_commands: saved.custom_commands,
+            custom_dialog: CustomDialog::default(),
+            custom_open: false,
+            history: Vec::new(),
+            history_open: false,
+            history_dir: history::dir(),
         };
         // 上一轮的控制台窗口已经随程序退出关掉了，抄写留下的脚本和日志可以清掉
         runner::clean_work(&run_work_dir());
@@ -334,6 +371,13 @@ impl TaskDeck {
                 built.parent.run_target = model::resolve_target(&built.parent, id);
             }
             app.insert_built(built);
+        }
+        let project_ids: HashSet<String> = app.projects.iter().map(|p| p.id.clone()).collect();
+        app.custom_commands
+            .retain(|project, _| project_ids.contains(project));
+        match history::load_at(&app.history_dir) {
+            Ok(entries) => app.history = entries,
+            Err(error) => app.status_line = error,
         }
         app.selected = saved
             .selected
@@ -440,7 +484,12 @@ impl TaskDeck {
         if let (Some(id), Some(project)) = (keep_target, self.projects.get_mut(anchor)) {
             project.run_target = model::resolve_target(project, &id);
         }
-        self.selected = self.projects.iter().position(|p| p.id == kept).or(Some(anchor));
+        self.selected = self
+            .projects
+            .iter()
+            .position(|p| p.id == kept)
+            .or(Some(anchor));
+        self.prune_custom_commands();
     }
 
     fn add_project(&mut self, path: PathBuf, name: String) {
@@ -513,6 +562,7 @@ impl TaskDeck {
                 p.implicit = false;
             }
         }
+        self.prune_custom_commands();
         self.collapsed.remove(&project.id);
         self.selected = if self.projects.is_empty() {
             None
@@ -560,8 +610,27 @@ impl TaskDeck {
             max_parallel: self.parallel_limit as u32,
             query_flutter_devices: self.query_devices,
             run_in_terminal: self.run_in_terminal,
+            custom_commands: self
+                .custom_commands
+                .iter()
+                .filter(|(project, _)| self.projects.iter().any(|item| &item.id == *project))
+                .map(|(project, commands)| (project.clone(), commands.clone()))
+                .collect(),
         };
-        store::save(&saved);
+        if let Err(error) = store::save(&saved) {
+            self.status_line = error.clone();
+            self.push_log(Tone::Err, error);
+        }
+    }
+
+    fn prune_custom_commands(&mut self) {
+        let active: HashSet<String> = self
+            .projects
+            .iter()
+            .map(|project| project.id.clone())
+            .collect();
+        self.custom_commands
+            .retain(|project, _| active.contains(project));
     }
 
     /// 顶栏「刷新」：把每个顶层目录重新识别一遍。
@@ -602,7 +671,11 @@ impl TaskDeck {
     }
 
     /// 一批行一次入账，然后统一裁剪：逐行调用裁剪的话，5000 行的扫描会跟着行数跑。
-    fn push_lines(&mut self, project: Option<&str>, lines: impl IntoIterator<Item = (Tone, String)>) {
+    fn push_lines(
+        &mut self,
+        project: Option<&str>,
+        lines: impl IntoIterator<Item = (Tone, String)>,
+    ) {
         for (tone, text) in lines {
             self.logs.push(LogLine {
                 tone,
@@ -657,7 +730,10 @@ impl TaskDeck {
         self.jobs
             .iter()
             .map(|job| {
-                Candidate::new(job.project.clone(), job.action).needs_device(job.device)
+                let mut candidate =
+                    Candidate::new(job.project.clone(), job.action).needs_device(job.device);
+                candidate.custom_id = job.custom_id;
+                candidate
             })
             .collect()
     }
@@ -686,7 +762,8 @@ impl TaskDeck {
         }
         // 没有目标就不知道往哪跑，先让用户在「运行目标」里挑一个
         if action == TaskAction::FlutterRun && project.run_target.is_none() {
-            self.status_line = "先选运行目标：点「刷新设备」列出设备，或在上面的下拉里挑一个".to_string();
+            self.status_line =
+                "先选运行目标：点「刷新设备」列出设备，或在上面的下拉里挑一个".to_string();
             return;
         }
         let candidate = Candidate::new(project.id.clone(), action)
@@ -713,6 +790,81 @@ impl TaskDeck {
         }
     }
 
+    fn request_custom(&mut self, command_id: u64) {
+        let Some(index) = self.selected else { return };
+        let Some(project) = self.projects.get(index) else {
+            return;
+        };
+        let Some(command) = self
+            .custom_commands
+            .get(&project.id)
+            .and_then(|commands| commands.iter().find(|command| command.id == command_id))
+            .cloned()
+        else {
+            self.status_line = "自定义命令已不存在，请重新打开工程详情".to_string();
+            return;
+        };
+        if command.program.trim().is_empty() {
+            self.status_line = format!("{} 没有设置可执行程序", command.label);
+            return;
+        }
+        let candidate = Candidate::custom(project.id.clone(), command_id);
+        if !schedule::accepts(
+            &self.active_candidates(),
+            &self.queued_candidates(),
+            &candidate,
+        ) {
+            self.status_line = format!("{} 已在运行或排队中", command.label);
+            return;
+        }
+        self.queue.push_back(candidate.clone());
+        self.log_filter = Some(candidate.project.clone());
+        self.dispatch();
+        if let Some(ahead) = self.queue_position(&candidate.project) {
+            self.status_line = if ahead == 0 {
+                format!("{} 已排队，下一个就轮到", command.label)
+            } else {
+                format!("{} 已排队，前面还有 {} 个任务", command.label, ahead)
+            };
+        }
+    }
+
+    fn candidate_label(&self, candidate: &Candidate) -> String {
+        candidate
+            .custom_id
+            .and_then(|id| {
+                self.custom_commands
+                    .get(&candidate.project)?
+                    .iter()
+                    .find(|command| command.id == id)
+                    .map(|command| command.label.clone())
+            })
+            .unwrap_or_else(|| candidate.action.label().to_string())
+    }
+
+    fn next_custom_id(&self, project: &str) -> u64 {
+        self.custom_commands
+            .get(project)
+            .into_iter()
+            .flatten()
+            .map(|command| command.id)
+            .chain(
+                self.jobs
+                    .iter()
+                    .filter(|job| job.project == project)
+                    .filter_map(|job| job.custom_id),
+            )
+            .chain(
+                self.queue
+                    .iter()
+                    .filter(|candidate| candidate.project == project)
+                    .filter_map(|candidate| candidate.custom_id),
+            )
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
     /// 从队列里尽量多地上车，直到容量或车道不允许。
     fn dispatch(&mut self) {
         loop {
@@ -725,11 +877,9 @@ impl TaskDeck {
                 break;
             };
             if let Err(error) = self.spawn_job(&candidate) {
-                self.push_log(
-                    Tone::Err,
-                    format!("无法启动 {}：{error}", candidate.action.label()),
-                );
-                self.status_line = format!("{} 启动失败", candidate.action.label());
+                let label = self.candidate_label(&candidate);
+                self.push_log(Tone::Err, format!("无法启动 {label}：{error}"));
+                self.status_line = format!("{label} 启动失败");
             }
         }
     }
@@ -744,10 +894,39 @@ impl TaskDeck {
         else {
             return Err("工程已不在列表中".to_string());
         };
-        let invocation = model::invocation_with(&project, candidate.action, self.dotnet_path.as_deref());
+        let custom = candidate.custom_id.and_then(|id| {
+            self.custom_commands
+                .get(&candidate.project)?
+                .iter()
+                .find(|command| command.id == id)
+                .cloned()
+        });
+        if candidate.action == TaskAction::Custom && custom.is_none() {
+            return Err("自定义命令已不存在".to_string());
+        }
+        let invocation = custom
+            .as_ref()
+            .map(|command| Invocation {
+                program: command.program.clone(),
+                args: command.args.clone(),
+            })
+            .unwrap_or_else(|| {
+                model::invocation_with(&project, candidate.action, self.dotnet_path.as_deref())
+            });
         let command = invocation.display();
+        let action_label = custom
+            .as_ref()
+            .map(|command| command.label.clone())
+            .unwrap_or_else(|| candidate.action.label().to_string());
         let cwd = project.build_root.clone();
         let job = self.next_job_id;
+        let started_at = unix_time_secs();
+        let header = vec![
+            format!("> {command}"),
+            format!("工作目录 {}", cwd.display()),
+        ];
+        let (history_id, history_path) = history::create_unique_log(&self.history_dir, &header)
+            .map_err(|error| format!("无法创建任务日志：{error}"))?;
         // 会常驻、要按键的动作放独立控制台窗口里跑：窗口里按 r 能热重载、q 退出，
         // 输出经 --tee 抄一份进日志，再由后台线程喂回下面这块面板。
         let terminal = self.run_in_terminal && candidate.action.wants_terminal();
@@ -757,7 +936,13 @@ impl TaskDeck {
         } else {
             runner::start(&invocation.program, &invocation.args, &cwd)
         };
-        let (pid, rx) = outcome.map_err(|error| error.to_string())?;
+        let (pid, rx) = match outcome {
+            Ok(started) => started,
+            Err(error) => {
+                let _ = std::fs::remove_file(&history_path);
+                return Err(error.to_string());
+            }
+        };
 
         self.next_job_id += 1;
         // 面板被拖得很矮就抬起来一点：日志进来了总得看得见
@@ -766,7 +951,7 @@ impl TaskDeck {
         }
         self.project_labels
             .insert(project.id.clone(), short_name(&project.display_name));
-        self.push_job_log(&project.id, Tone::Cmd, format!("> {command}"));
+        self.push_job_log(&project.id, Tone::Cmd, header[0].clone());
         if terminal {
             self.push_job_log(
                 &project.id,
@@ -774,18 +959,26 @@ impl TaskDeck {
                 "已在新终端窗口里跑：那边可以按 r 热重载、q 退出，输出同时抄到这里",
             );
         }
-        self.push_job_log(&project.id, Tone::Normal, format!("工作目录 {}", cwd.display()));
+        self.push_job_log(&project.id, Tone::Normal, header[1].clone());
         self.jobs.push(Job {
             id: job,
             project: candidate.project.clone(),
+            project_name: project.display_name.clone(),
             action: candidate.action,
+            custom_id: candidate.custom_id,
+            action_label: action_label.clone(),
+            command: command.clone(),
             device: candidate.device,
             pid,
             started: Instant::now(),
+            started_at,
+            history_id,
+            history_path,
+            history_failed: false,
             rx,
             stopping: None,
         });
-        self.status_line = format!("{} 已启动", candidate.action.label());
+        self.status_line = format!("{action_label} 已启动");
         Ok(())
     }
 
@@ -816,7 +1009,7 @@ impl TaskDeck {
             .jobs
             .iter()
             .find(|job| job.id == id)
-            .map(|job| (job.pid, job.action.label(), job.project.clone()))
+            .map(|job| (job.pid, job.action_label.clone(), job.project.clone()))
         else {
             return;
         };
@@ -847,10 +1040,12 @@ impl TaskDeck {
                 continue;
             };
             let job = self.jobs.remove(at);
-            let text = format!("{} 已中止", job.action.label());
+            let elapsed = job.started.elapsed().as_secs();
+            let text = format!("{} 已中止", job.action_label);
             self.push_job_log(&job.project, Tone::Warn, text.clone());
-            self.status_line = text;
-            self.outcome.insert(job.project, Outcome::Aborted);
+            self.status_line = text.clone();
+            self.outcome.insert(job.project.clone(), Outcome::Aborted);
+            self.record_history(&job, HistoryOutcome::Aborted, None, elapsed, &text);
         }
         if settled {
             self.dispatch();
@@ -921,8 +1116,7 @@ impl TaskDeck {
                         self.status_line = "包已下载，正在准备替换文件…".to_string();
                         match update::apply_portable(&path) {
                             Ok(()) => {
-                                self.status_line =
-                                    "文件将被替换，TaskDeck 会自己重启".to_string();
+                                self.status_line = "文件将被替换，TaskDeck 会自己重启".to_string();
                                 self.quitting = true;
                             }
                             Err(error) => {
@@ -971,7 +1165,6 @@ impl TaskDeck {
     fn poll(&mut self) {
         self.poll_incoming();
         self.poll_devices();
-        self.settle_stopping();
 
         // 先把所有任务的管道收干、收进临时表，再统一入账：
         // 边遍历 `jobs` 边改 `logs` 会和借用检查打架，并行之后更绕不开。
@@ -987,6 +1180,13 @@ impl TaskDeck {
                 exits.push((job.id, code));
             }
         }
+        let log_paths: HashMap<u64, PathBuf> = self
+            .jobs
+            .iter()
+            .filter(|job| !job.history_failed)
+            .map(|job| (job.id, job.history_path.clone()))
+            .collect();
+        let mut disk_lines: HashMap<u64, Vec<String>> = HashMap::new();
         for (job, text) in lines {
             let tone = classify(&text);
             // 行里只存原始文本，来源靠 `project` 字段；前缀在渲染时按视图决定加不加
@@ -994,11 +1194,36 @@ impl TaskDeck {
                 continue;
             };
             let project = project.clone();
+            disk_lines.entry(job).or_default().push(text.clone());
             self.push_job_log(&project, tone, text);
+        }
+        let mut write_failures = Vec::new();
+        for (job_id, lines) in disk_lines {
+            let Some(path) = log_paths.get(&job_id) else {
+                continue;
+            };
+            if let Err(error) = history::append_lines(path, &lines) {
+                write_failures.push((job_id, error.to_string()));
+            }
+        }
+        for (job_id, error) in write_failures {
+            let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) else {
+                continue;
+            };
+            if !job.history_failed {
+                job.history_failed = true;
+                let project = job.project.clone();
+                self.push_job_log(
+                    &project,
+                    Tone::Err,
+                    format!("任务日志写入失败，后续输出不会保留：{error}"),
+                );
+            }
         }
         for (job, code) in exits {
             self.finish_job(job, code);
         }
+        self.settle_stopping();
     }
 
     // ---------- Flutter 运行目标 ----------
@@ -1189,7 +1414,11 @@ impl TaskDeck {
     ///
     /// 按工程而不是按任务：同一个工程跑五次还是一个 tab，跑的次数不会再堆 tab。
     fn console_tabs(&self) -> Vec<(String, String)> {
-        let mut owners: Vec<String> = self.logs.iter().filter_map(|line| line.project.clone()).collect();
+        let mut owners: Vec<String> = self
+            .logs
+            .iter()
+            .filter_map(|line| line.project.clone())
+            .collect();
         owners.sort();
         owners.dedup();
         let mut ids: Vec<String> = Vec::new();
@@ -1265,7 +1494,7 @@ impl TaskDeck {
         } else {
             format!("已请求中止 {count} 个任务，清掉 {queued} 个排队")
         };
-        self.status_line = text;
+        self.status_line = text.clone();
     }
 
     /// 收口一条任务：定结果、写摘要、记工程状态。
@@ -1283,23 +1512,339 @@ impl TaskDeck {
         };
         let elapsed = job.started.elapsed().as_secs();
         let text = match outcome {
-            Outcome::Ok => format!("{} 完成，用时 {elapsed}s", job.action.label()),
+            Outcome::Ok => format!("{} 完成，用时 {elapsed}s", job.action_label),
             Outcome::Failed => format!(
                 "{} 失败，退出码 {}，用时 {elapsed}s",
-                job.action.label(),
+                job.action_label,
                 code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
             ),
-            Outcome::Aborted => format!("{} 已中止，用时 {elapsed}s", job.action.label()),
+            Outcome::Aborted => format!("{} 已中止，用时 {elapsed}s", job.action_label),
         };
         let tone = match outcome {
             Outcome::Ok => Tone::Normal,
             _ => Tone::Err,
         };
         self.push_job_log(&job.project, tone, text.clone());
-        self.status_line = text;
-        self.outcome.insert(job.project, outcome);
+        self.status_line = text.clone();
+        self.outcome.insert(job.project.clone(), outcome);
+        let history_outcome = match outcome {
+            Outcome::Ok => HistoryOutcome::Success,
+            Outcome::Failed => HistoryOutcome::Failed,
+            Outcome::Aborted => HistoryOutcome::Aborted,
+        };
+        self.record_history(&job, history_outcome, code, elapsed, &text);
         // 空出一个位置，从队列里补下一个
         self.dispatch();
+    }
+
+    fn record_history(
+        &mut self,
+        job: &Job,
+        outcome: HistoryOutcome,
+        exit_code: Option<i32>,
+        duration_secs: u64,
+        summary: &str,
+    ) {
+        if job.history_id == 0 {
+            return;
+        }
+        if !job.history_failed {
+            if let Err(error) = history::append_lines(&job.history_path, &[summary.to_string()]) {
+                self.push_log(
+                    Tone::Err,
+                    format!("无法写入任务日志 {}：{error}", job.history_path.display()),
+                );
+            }
+        }
+        let entry = HistoryEntry {
+            id: job.history_id,
+            project_id: job.project.clone(),
+            project_name: job.project_name.clone(),
+            action: job.action_label.clone(),
+            command: job.command.clone(),
+            started_at: job.started_at,
+            duration_secs,
+            outcome,
+            exit_code,
+            log_file: history::log_file(job.history_id),
+        };
+        match history::record_at(&self.history_dir, entry) {
+            Ok((entries, cleanup_errors)) => {
+                self.history = entries;
+                for error in cleanup_errors {
+                    self.push_log(Tone::Warn, error);
+                }
+            }
+            Err(error) => self.push_log(Tone::Err, error),
+        }
+    }
+
+    fn open_custom_dialog(&mut self, project: &str) {
+        self.custom_dialog = CustomDialog {
+            project: Some(project.to_string()),
+            ..CustomDialog::default()
+        };
+        self.custom_open = true;
+    }
+
+    fn show_history_log(&mut self, entry: &HistoryEntry) -> Result<(), String> {
+        let lines = history::read_log_at(&self.history_dir, entry)?;
+        self.project_labels
+            .insert(entry.project_id.clone(), short_name(&entry.project_name));
+        self.logs
+            .retain(|line| line.project.as_deref() != Some(entry.project_id.as_str()));
+        let rows = lines
+            .into_iter()
+            .map(|text| (classify(&text), text))
+            .collect::<Vec<_>>();
+        self.push_lines(Some(&entry.project_id), rows);
+        self.log_filter = Some(entry.project_id.clone());
+        self.status_line = format!(
+            "已载入 {} 的历史日志（{} · {}）",
+            entry.project_name,
+            entry.action,
+            entry.outcome.label()
+        );
+        Ok(())
+    }
+
+    fn custom_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("custom") {
+            return;
+        }
+        let Some(project_id) = self.custom_dialog.project.clone() else {
+            ui.close_dialog("custom");
+            return;
+        };
+        let project_name = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .map(|project| project.display_name.clone())
+            .unwrap_or_else(|| project_id.clone());
+        let muted = ui.theme().muted_foreground;
+        let commands = self
+            .custom_commands
+            .get(&project_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut edit = None;
+        let mut remove = None;
+        let mut save = false;
+        let mut add = false;
+        let mut close = false;
+
+        let _ = ui
+            .dialog("custom")
+            .title(format!("{project_name} · 自定义命令"))
+            .children(|ui| {
+                ui.column().w(560.0).gap(8).children(|ui| {
+                    if commands.is_empty() {
+                        ui.text("还没有自定义命令").text_sm();
+                    }
+                    for command in &commands {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.text(command.label.clone()).text_sm();
+                            ui.text(command.program.clone())
+                                .text_sm()
+                                .truncate()
+                                .text_color(muted);
+                            ui.spacer();
+                            if ui.button("编辑").small().clicked() {
+                                edit = Some(command.clone());
+                            }
+                            if ui.button("删除").small().danger().clicked() {
+                                remove = Some(command.id);
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.text(if self.custom_dialog.editing.is_some() {
+                        "编辑命令"
+                    } else {
+                        "新建命令"
+                    })
+                    .text_sm()
+                    .text_color(muted);
+                    ui.text_input(&mut self.custom_dialog.label)
+                        .placeholder("按钮名称，例如 运行测试");
+                    ui.text_input(&mut self.custom_dialog.program)
+                        .placeholder("可执行程序，例如 cargo 或 C:\\tools\\build.exe");
+                    ui.text_input(&mut self.custom_dialog.arguments)
+                        .placeholder("参数，例如 test --package \"my app\"");
+                    ui.text("参数按空格拆分；双引号可把含空格的内容作为一个参数。不会经过 shell。")
+                        .text_sm()
+                        .text_color(muted);
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        if ui.button("新建").small().clicked() {
+                            add = true;
+                        }
+                        if ui
+                            .button(if self.custom_dialog.editing.is_some() {
+                                "保存修改"
+                            } else {
+                                "添加命令"
+                            })
+                            .primary()
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        ui.spacer();
+                        if ui.button("关闭").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if let Some(command) = edit {
+            self.custom_dialog.editing = Some(command.id);
+            self.custom_dialog.label = command.label;
+            self.custom_dialog.program = command.program;
+            self.custom_dialog.arguments = model::format_arguments(&command.args);
+        }
+        if let Some(id) = remove {
+            let queued_before = self.queue.len();
+            self.queue.retain(|candidate| {
+                candidate.project != project_id || candidate.custom_id != Some(id)
+            });
+            let cancelled = queued_before != self.queue.len();
+            let empty = if let Some(commands) = self.custom_commands.get_mut(&project_id) {
+                commands.retain(|command| command.id != id);
+                commands.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.custom_commands.remove(&project_id);
+            }
+            if self.custom_dialog.editing == Some(id) {
+                self.custom_dialog = CustomDialog {
+                    project: Some(project_id.clone()),
+                    ..CustomDialog::default()
+                };
+            }
+            self.persist();
+            self.status_line = if cancelled {
+                "已删除自定义命令，并取消其排队任务".to_string()
+            } else {
+                "已删除自定义命令".to_string()
+            };
+        }
+        if add {
+            self.custom_dialog.editing = None;
+            self.custom_dialog.label.clear();
+            self.custom_dialog.program.clear();
+            self.custom_dialog.arguments.clear();
+        }
+        if save {
+            let label = self.custom_dialog.label.trim().to_string();
+            let program = self.custom_dialog.program.trim().to_string();
+            match model::parse_arguments(&self.custom_dialog.arguments) {
+                Err(error) => self.status_line = error,
+                Ok(_) if label.is_empty() || program.is_empty() => {
+                    self.status_line = "请填写命令名称和可执行程序".to_string();
+                }
+                Ok(args) => {
+                    let id = self
+                        .custom_dialog
+                        .editing
+                        .unwrap_or_else(|| self.next_custom_id(&project_id));
+                    let commands = self.custom_commands.entry(project_id.clone()).or_default();
+                    let command = CustomCommand {
+                        id,
+                        label,
+                        program,
+                        args,
+                    };
+                    if let Some(existing) = commands.iter_mut().find(|item| item.id == id) {
+                        *existing = command;
+                    } else {
+                        commands.push(command);
+                    }
+                    self.custom_dialog.editing = None;
+                    self.custom_dialog.label.clear();
+                    self.custom_dialog.program.clear();
+                    self.custom_dialog.arguments.clear();
+                    self.persist();
+                    self.status_line = "自定义命令已保存".to_string();
+                }
+            }
+        }
+        if close {
+            ui.close_dialog("custom");
+        }
+    }
+
+    fn history_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("history") {
+            return;
+        }
+        let mut close = false;
+        let mut open_dir = false;
+        let mut show = None;
+        let muted = ui.theme().muted_foreground;
+        let _ = ui.dialog("history").title("任务历史").children(|ui| {
+            ui.column().w(620.0).gap(8).children(|ui| {
+                if self.history.is_empty() {
+                    ui.empty("还没有已完成的任务")
+                        .description("任务完成后会自动记录日志和结果");
+                } else {
+                    ui.scroll().w_fill().h(360.0).children(|ui| {
+                        for entry in &self.history {
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    let summary = format!(
+                                        "{} · {} · {} · {}s",
+                                        entry.project_name,
+                                        entry.action,
+                                        entry.outcome.label(),
+                                        entry.duration_secs
+                                    );
+                                    ui.text(summary).text_sm().truncate();
+                                    ui.spacer();
+                                    if ui.button("查看日志").small().clicked() {
+                                        show = Some(entry.clone());
+                                    }
+                                });
+                                ui.text(entry.command.clone())
+                                    .text_sm()
+                                    .truncate()
+                                    .text_color(muted);
+                            });
+                        }
+                    });
+                }
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("最多保留最近 100 次任务")
+                        .text_sm()
+                        .text_color(muted);
+                    ui.spacer();
+                    if ui.button("打开日志目录").small().clicked() {
+                        open_dir = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if let Some(entry) = show {
+            match self.show_history_log(&entry) {
+                Ok(()) => ui.close_dialog("history"),
+                Err(error) => self.status_line = error,
+            }
+        }
+        if open_dir {
+            match reveal_dir(&self.history_dir) {
+                Ok(path) => self.status_line = format!("已打开 {}", path.display()),
+                Err(error) => self.status_line = error,
+            }
+        }
+        if close {
+            ui.close_dialog("history");
+        }
     }
 
     // ---------- UI ----------
@@ -1315,7 +1860,9 @@ impl TaskDeck {
             .bg(theme.surface)
             .children(|ui| {
                 ui.text("TaskDeck").text_color(theme.foreground);
-                ui.text("任务台").text_sm().text_color(theme.muted_foreground);
+                ui.text("任务台")
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
                 // 版本 + 构建类型：Debug 用警示色，避免和正式版看混
                 let version_color = if version::IS_DEBUG {
                     theme.warning
@@ -1329,7 +1876,11 @@ impl TaskDeck {
                 // 并行容量胶囊：到上限变强调色，「全部中止」跟着出现
                 if !self.jobs.is_empty() || !self.queue.is_empty() {
                     let full = self.jobs.len() >= self.parallel_limit;
-                    let color = if full { theme.accent } else { theme.muted_foreground };
+                    let color = if full {
+                        theme.accent
+                    } else {
+                        theme.muted_foreground
+                    };
                     ui.container(
                         Style::row()
                             .px(8)
@@ -1337,7 +1888,9 @@ impl TaskDeck {
                             .gap(4)
                             .items_center()
                             .rounded(999)
-                            .bg(theme.background.mix(theme.accent, if full { 0.16 } else { 0.06 })),
+                            .bg(theme
+                                .background
+                                .mix(theme.accent, if full { 0.16 } else { 0.06 })),
                     )
                     .children(|ui| {
                         let mut text = format!("运行 {}/{}", self.jobs.len(), self.parallel_limit);
@@ -1354,6 +1907,9 @@ impl TaskDeck {
                 }
                 if ui.button("检查更新").small().clicked() {
                     self.begin_check();
+                }
+                if ui.button("历史").small().clicked() {
+                    self.history_open = true;
                 }
                 let label = match self.dark {
                     Some(true) => "深色",
@@ -1410,22 +1966,21 @@ impl TaskDeck {
                         self.status_line = "已重新识别全部工程".to_string();
                     }
                 });
-                ui.text_input(&mut self.search).placeholder("过滤名称或路径");
+                ui.text_input(&mut self.search)
+                    .placeholder("过滤名称或路径");
 
                 let rows = self.tree_rows();
 
                 if rows.is_empty() {
-                    ui.empty("还没有工程").description("点右上角“添加工程”选择目录");
+                    ui.empty("还没有工程")
+                        .description("点右上角“添加工程”选择目录");
                     return;
                 }
 
-                ui.list(rows.len())
-                    .row_height(58.0)
-                    .fill()
-                    .show(|ui, row| {
-                        let row = rows[row];
-                        self.project_row(ui, row);
-                    });
+                ui.list(rows.len()).row_height(58.0).fill().show(|ui, row| {
+                    let row = rows[row];
+                    self.project_row(ui, row);
+                });
             });
     }
 
@@ -1438,7 +1993,11 @@ impl TaskDeck {
                 let p = &self.projects[i];
                 keyword.is_empty()
                     || p.display_name.to_lowercase().contains(&keyword)
-                    || p.path.display().to_string().to_lowercase().contains(&keyword)
+                    || p.path
+                        .display()
+                        .to_string()
+                        .to_lowercase()
+                        .contains(&keyword)
             })
             .collect();
 
@@ -1512,15 +2071,14 @@ impl TaskDeck {
         };
         let dot = self.dot_color(index, theme);
         // 行内状态文字：运行中/排队时把话说清楚，不靠点颜色猜
-        let state_hint: Option<(String, cpui::Color)> = if let Some(job) =
-            self.job_for(&id)
-        {
+        let state_hint: Option<(String, cpui::Color)> = if let Some(job) = self.job_for(&id) {
             Some((
-                format!("{} {}", job.action.label(), job.started.elapsed().as_secs()),
+                format!("{} {}", job.action_label, job.started.elapsed().as_secs()),
                 theme.accent,
             ))
         } else {
-            self.queue_position(&id).map(|_| ("排队".to_string(), theme.muted_foreground))
+            self.queue_position(&id)
+                .map(|_| ("排队".to_string(), theme.muted_foreground))
         };
         let background = if selected {
             theme.background.mix(theme.accent, 0.16)
@@ -1550,7 +2108,9 @@ impl TaskDeck {
                             ui.image(bitmap).size(18.0, 18.0).alt(kind_label);
                         }
                         None => {
-                            ui.text(kind_label).text_sm().text_color(theme.muted_foreground);
+                            ui.text(kind_label)
+                                .text_sm()
+                                .text_color(theme.muted_foreground);
                         }
                     }
                     ui.text(name.clone()).text_color(theme.foreground);
@@ -1568,7 +2128,9 @@ impl TaskDeck {
                         ui.text("●").text_color(dot);
                     }
                 });
-                ui.text(path.clone()).text_sm().text_color(theme.muted_foreground);
+                ui.text(path.clone())
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
             });
 
         if response.clicked() {
@@ -1580,8 +2142,7 @@ impl TaskDeck {
                 self.log_filter = Some(id.clone());
             }
             if !container && self.env.get(&self.projects[index].id).is_none() {
-                let report =
-                    EnvReport::check(&self.projects[index], self.dotnet_path.as_deref());
+                let report = EnvReport::check(&self.projects[index], self.dotnet_path.as_deref());
                 let id = self.projects[index].id.clone();
                 self.env.insert(id, report);
             }
@@ -1634,8 +2195,8 @@ impl TaskDeck {
             },
             RowAction::OpenInWinc => {
                 // 目录被删过一层时退回最近的已存在目录，和「打开目录」一致
-                let dir = nearest_existing_dir(&project.path)
-                    .unwrap_or_else(|| project.path.clone());
+                let dir =
+                    nearest_existing_dir(&project.path).unwrap_or_else(|| project.path.clone());
                 match winc::open(&dir) {
                     Ok(opened) => {
                         self.status_line = format!("已在 Winc 中打开 {}", opened.display());
@@ -1688,7 +2249,8 @@ impl TaskDeck {
         let theme = ui.theme();
         let Some(index) = self.selected else {
             ui.column().w_fill().h_fill().p(16).children(|ui| {
-                ui.text("从左侧选择一个工程").text_color(theme.muted_foreground);
+                ui.text("从左侧选择一个工程")
+                    .text_color(theme.muted_foreground);
             });
             return;
         };
@@ -1847,8 +2409,32 @@ impl TaskDeck {
                 if !project.note.is_empty() {
                     ui.text(project.note.clone()).text_sm().text_color(theme.warning);
                 }
+                let custom_commands = self
+                    .custom_commands
+                    .get(&project.id)
+                    .cloned()
+                    .unwrap_or_default();
                 if project.kind == ProjectKind::Unknown {
                     ui.text("无法识别该工程").text_color(theme.danger);
+                    ui.text("自定义命令").text_sm().text_color(theme.muted_foreground);
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        for command in &custom_commands {
+                            let invocation = Invocation {
+                                program: command.program.clone(),
+                                args: command.args.clone(),
+                            };
+                            let button = ui
+                                .button(command.label.clone())
+                                .tooltip(invocation.display())
+                                .disabled(self.job_for(&project.id).is_some());
+                            if button.clicked() {
+                                self.request_custom(command.id);
+                            }
+                        }
+                        if ui.button("管理…").small().outline().clicked() {
+                            self.open_custom_dialog(&project.id);
+                        }
+                    });
                     if ui.button("重新识别").small().clicked() {
                         self.refresh(index);
                     }
@@ -1943,6 +2529,26 @@ impl TaskDeck {
                         }
                     });
                 }
+
+                ui.text("自定义命令").text_sm().text_color(theme.muted_foreground);
+                ui.flow().w_fill().gap(6).children(|ui| {
+                    for command in &custom_commands {
+                        let invocation = Invocation {
+                            program: command.program.clone(),
+                            args: command.args.clone(),
+                        };
+                        let button = ui
+                            .button(command.label.clone())
+                            .tooltip(invocation.display())
+                            .disabled(running_here);
+                        if button.clicked() {
+                            self.request_custom(command.id);
+                        }
+                    }
+                    if ui.button("管理…").small().outline().clicked() {
+                        self.open_custom_dialog(&project.id);
+                    }
+                });
 
                 let artifacts = model::artifacts_for(&project);
                 if !artifacts.is_empty() {
@@ -2078,7 +2684,11 @@ impl TaskDeck {
                         // 每个出过输出的工程一个 tab：并行时按工程看，跑几次都是一个 tab
                         let all_active = filter.is_none();
                         let button = ui.button("全部").small();
-                        let button = if all_active { button.primary() } else { button.outline() };
+                        let button = if all_active {
+                            button.primary()
+                        } else {
+                            button.outline()
+                        };
                         if button.clicked() {
                             self.log_filter = None;
                         }
@@ -2090,8 +2700,7 @@ impl TaskDeck {
                                 Some((status, _)) => format!("{label} · {status}"),
                                 None => label.clone(),
                             };
-                            let failed =
-                                matches!(self.outcome.get(project), Some(Outcome::Failed));
+                            let failed = matches!(self.outcome.get(project), Some(Outcome::Failed));
                             let button = ui.button(text).small();
                             let button = if active {
                                 button.primary()
@@ -2236,9 +2845,7 @@ impl TaskDeck {
                             .collect::<Vec<_>>()
                             .join("\n");
                         if !notes.trim().is_empty() {
-                            ui.text(notes)
-                                .text_sm()
-                                .text_color(theme.muted_foreground);
+                            ui.text(notes).text_sm().text_color(theme.muted_foreground);
                         }
                         if release.asset_for(self.install_mode).is_none() {
                             let text = match self.install_mode {
@@ -2450,7 +3057,8 @@ impl TaskDeck {
                         Some(false) => "浅色",
                         None => "跟随系统",
                     };
-                    self.settings.notify(Level::Info, format!("主题改为 {label}"));
+                    self.settings
+                        .notify(Level::Info, format!("主题改为 {label}"));
                 }
                 Action::SetQueryDevices(value) => {
                     self.query_devices = value;
@@ -2486,8 +3094,7 @@ impl TaskDeck {
                         .collect::<Vec<_>>()
                         .join("\n");
                     ui.copy_text(paths);
-                    self.settings
-                        .notify(Level::Ok, "三处注册表路径已复制");
+                    self.settings.notify(Level::Ok, "三处注册表路径已复制");
                 }
                 Action::OpenConfigDir => match reveal_dir(&store::dir()) {
                     Ok(path) => self
@@ -2604,10 +3211,20 @@ impl TaskDeck {
             self.rename_open = false;
             ui.open_dialog("rename");
         }
+        if self.custom_open {
+            self.custom_open = false;
+            ui.open_dialog("custom");
+        }
+        if self.history_open {
+            self.history_open = false;
+            ui.open_dialog("history");
+        }
 
         self.update_dialog(ui);
         self.settings_dialog(ui);
         self.rename_dialog(ui);
+        self.custom_dialog(ui);
+        self.history_dialog(ui);
 
         if ui.is_dialog_open("add") {
             let mut confirm = false;
@@ -2616,13 +3233,15 @@ impl TaskDeck {
                 ui.column().w(460.0).gap(10).children(|ui| {
                     ui.text("工程目录").text_sm();
                     ui.row().w_fill().gap(6).children(|ui| {
-                        ui.text_input(&mut self.add_path).placeholder("D:\\path\\to\\project");
+                        ui.text_input(&mut self.add_path)
+                            .placeholder("D:\\path\\to\\project");
                         if ui.button("浏览…").small().clicked() {
                             self.open_picker();
                         }
                     });
                     ui.text("显示名（留空则取目录名）").text_sm();
-                    ui.text_input(&mut self.add_name).placeholder("例如 我的 App");
+                    ui.text_input(&mut self.add_name)
+                        .placeholder("例如 我的 App");
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
                         if ui.button("取消").clicked() {
                             cancel = true;
@@ -2807,11 +3426,14 @@ impl TaskDeck {
                 let selected = picker.selected().map(|path| path.to_path_buf());
                 if entries.is_empty() {
                     if at_computer {
-                        ui.empty("没有找到盘符").description("直接在上面的搜索框里填路径也可以");
+                        ui.empty("没有找到盘符")
+                            .description("直接在上面的搜索框里填路径也可以");
                     } else if searching {
-                        ui.empty("没有匹配的目录").description("换个关键词，或点上面的常用工作区");
+                        ui.empty("没有匹配的目录")
+                            .description("换个关键词，或点上面的常用工作区");
                     } else {
-                        ui.empty("这个目录下没有子目录").description("可以就选它，或点「上一级」");
+                        ui.empty("这个目录下没有子目录")
+                            .description("可以就选它，或点「上一级」");
                     }
                 } else {
                     let count = entries.len();
@@ -2860,9 +3482,7 @@ impl TaskDeck {
                                     ui.text(name).text_sm().text_color(theme.foreground);
                                     if let Some(hint) = hint {
                                         ui.spacer();
-                                        ui.text(hint)
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground);
+                                        ui.text(hint).text_sm().text_color(theme.muted_foreground);
                                     }
                                 });
                             if response.double_clicked() {
@@ -2970,26 +3590,23 @@ impl App for TaskDeck {
         let mut left = self.left_width;
         let mut console = self.console_height;
 
-        ui.column()
-            .w_fill()
-            .h_fill()
-            .children(|ui| {
-                self.top_bar(ui);
-                ui.separator();
-                ui.resizable(&mut left)
-                    .min(180.0)
-                    .max(360.0)
-                    .first(|ui| self.left_panel(ui))
-                    .second(|ui| {
-                        ui.resizable(&mut console)
-                            .vertical()
-                            .size_second()
-                            .min(120.0)
-                            .max(620.0)
-                            .first(|ui| self.middle_panel(ui))
-                            .second(|ui| self.console_panel(ui));
-                    });
-            });
+        ui.column().w_fill().h_fill().children(|ui| {
+            self.top_bar(ui);
+            ui.separator();
+            ui.resizable(&mut left)
+                .min(180.0)
+                .max(360.0)
+                .first(|ui| self.left_panel(ui))
+                .second(|ui| {
+                    ui.resizable(&mut console)
+                        .vertical()
+                        .size_second()
+                        .min(120.0)
+                        .max(620.0)
+                        .first(|ui| self.middle_panel(ui))
+                        .second(|ui| self.console_panel(ui));
+                });
+        });
 
         self.left_width = left;
         self.console_height = console;
@@ -3017,6 +3634,13 @@ impl App for TaskDeck {
 }
 
 /// 控制台窗口抄写用的工作目录：批处理脚本和日志都放这儿，启动时整目录清一次。
+fn unix_time_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn run_work_dir() -> PathBuf {
     std::env::temp_dir().join("TaskDeck").join("runs")
 }
@@ -3311,6 +3935,11 @@ mod tests {
     /// 一个容器（两个子工程）+ 一个普通工程，按插入顺序摆好。
     fn demo_deck() -> TaskDeck {
         let mut deck = TaskDeck::new(Saved::default(), Vec::new(), crate::instance::idle());
+        deck.history_dir = std::env::temp_dir().join(format!(
+            "taskdeck-app-history-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         deck.projects.push(demo_project(
             "d:\\repo\\bridge",
             ProjectKind::Unknown,
@@ -3336,6 +3965,50 @@ mod tests {
             0,
         ));
         deck
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_command_runs_and_records_its_output_in_history() {
+        let mut deck = demo_deck();
+        let history_dir = std::env::temp_dir().join(format!(
+            "taskdeck-custom-history-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&history_dir);
+        let project_root = history_dir.join("project");
+        std::fs::create_dir_all(&project_root).expect("建立临时工程目录");
+        deck.history_dir = history_dir.clone();
+        let project = project_root.display().to_string();
+        deck.projects[3].id = project.clone();
+        deck.projects[3].path = project_root.clone();
+        deck.projects[3].build_root = project_root;
+        deck.custom_commands.insert(
+            project.clone(),
+            vec![CustomCommand {
+                id: 1,
+                label: "测试输出".to_string(),
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "printf 'custom-output\\n'".to_string()],
+            }],
+        );
+        deck.selected = Some(3);
+        deck.request_custom(1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !deck.jobs.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            deck.poll();
+        }
+
+        assert!(deck.jobs.is_empty(), "自定义命令应正常结束");
+        assert_eq!(deck.history.len(), 1);
+        assert_eq!(deck.history[0].action, "测试输出");
+        assert_eq!(deck.history[0].outcome, HistoryOutcome::Success);
+        let lines = history::read_log_at(&history_dir, &deck.history[0]).expect("读取历史日志");
+        assert!(lines.iter().any(|line| line == "custom-output"));
+        let _ = std::fs::remove_dir_all(history_dir);
     }
 
     fn row_indices(rows: &[TreeRow]) -> Vec<usize> {
@@ -3385,7 +4058,10 @@ mod tests {
         let deck = demo_deck();
         let container = &deck.projects[0];
         assert!(container.is_container());
-        assert!(!deck.env.contains_key(&container.id), "容器不该有环境检测结果");
+        assert!(
+            !deck.env.contains_key(&container.id),
+            "容器不该有环境检测结果"
+        );
     }
 
     // ---------- 任务（P1：Job 化之后的不变式） ----------
@@ -3394,10 +4070,18 @@ mod tests {
         Job {
             id: 1,
             project: project.to_string(),
+            project_name: project.to_string(),
             action,
+            custom_id: None,
+            action_label: action.label().to_string(),
+            command: String::new(),
             device: action.needs_device(),
             pid: 0,
             started: Instant::now(),
+            started_at: 0,
+            history_id: 0,
+            history_path: PathBuf::new(),
+            history_failed: false,
             rx,
             stopping: None,
         }
@@ -3407,8 +4091,11 @@ mod tests {
     fn a_single_job_still_gets_the_whole_log_budget() {
         let mut deck = demo_deck();
         let (_tx, rx) = std::sync::mpsc::channel();
-        deck.jobs
-            .push(job_on("d:\\repo\\easyhome", TaskAction::CargoBuildDebug, rx));
+        deck.jobs.push(job_on(
+            "d:\\repo\\easyhome",
+            TaskAction::CargoBuildDebug,
+            rx,
+        ));
         for i in 0..(LOG_LIMIT - 100) {
             deck.push_job_log("d:\\repo\\easyhome", Tone::Normal, format!("line {i}"));
         }
@@ -3432,7 +4119,11 @@ mod tests {
         for i in 0..(LOG_LIMIT / 2 + 200) {
             deck.push_job_log("d:\\repo\\easyhome", Tone::Normal, format!("line {i}"));
         }
-        deck.push_job_log("d:\\repo\\bridge\\androidapp", Tone::Normal, "另一个任务的输出");
+        deck.push_job_log(
+            "d:\\repo\\bridge\\androidapp",
+            Tone::Normal,
+            "另一个任务的输出",
+        );
 
         let mine: Vec<&LogLine> = deck
             .logs
@@ -3475,18 +4166,18 @@ mod tests {
     fn finishing_a_job_records_the_outcome_and_frees_the_slot() {
         let mut deck = demo_deck();
         let (tx, rx) = std::sync::mpsc::channel();
-        deck.jobs
-            .push(job_on("d:\\repo\\easyhome", TaskAction::CargoBuildDebug, rx));
+        deck.jobs.push(job_on(
+            "d:\\repo\\easyhome",
+            TaskAction::CargoBuildDebug,
+            rx,
+        ));
         tx.send(RunEvent::Line("Compiling".to_string())).ok();
         tx.send(RunEvent::Exit(Some(0))).ok();
 
         deck.poll();
 
         assert!(deck.jobs.is_empty(), "跑完就该把运行位空出来");
-        assert_eq!(
-            deck.outcome.get("d:\\repo\\easyhome"),
-            Some(&Outcome::Ok)
-        );
+        assert_eq!(deck.outcome.get("d:\\repo\\easyhome"), Some(&Outcome::Ok));
         assert!(deck.logs.iter().any(|line| line.text.contains("Compiling")));
         assert!(deck.logs.iter().any(|line| line.text.contains("完成")));
     }
@@ -3552,10 +4243,16 @@ mod tests {
     fn job_for_matches_only_its_own_project() {
         let mut deck = demo_deck();
         let (_tx, rx) = std::sync::mpsc::channel();
-        deck.jobs
-            .push(job_on("d:\\repo\\easyhome", TaskAction::CargoBuildDebug, rx));
+        deck.jobs.push(job_on(
+            "d:\\repo\\easyhome",
+            TaskAction::CargoBuildDebug,
+            rx,
+        ));
 
-        assert_eq!(deck.job_for("d:\\repo\\easyhome").map(|job| job.id), Some(1));
+        assert_eq!(
+            deck.job_for("d:\\repo\\easyhome").map(|job| job.id),
+            Some(1)
+        );
         assert!(deck.job_for("d:\\repo\\bridge").is_none());
     }
 
@@ -3603,8 +4300,10 @@ mod tests {
     #[test]
     fn removing_a_project_drops_its_queued_tasks() {
         let mut deck = demo_deck();
-        deck.queue
-            .push_back(Candidate::new("d:\\repo\\easyhome", TaskAction::GradleDebug));
+        deck.queue.push_back(Candidate::new(
+            "d:\\repo\\easyhome",
+            TaskAction::GradleDebug,
+        ));
         deck.queue
             .push_back(Candidate::new("d:\\repo\\bridge", TaskAction::GradleDebug));
 
@@ -3669,7 +4368,11 @@ mod tests {
             .iter()
             .any(|line| line.project.as_deref() == Some(android)));
         assert!(deck.logs.iter().any(|line| line.project.is_none()));
-        assert_eq!(deck.log_filter, Some(easyhome.to_string()), "清完还停在原工程上");
+        assert_eq!(
+            deck.log_filter,
+            Some(easyhome.to_string()),
+            "清完还停在原工程上"
+        );
     }
 
     #[test]
@@ -3677,7 +4380,10 @@ mod tests {
         let theme = cpui::Theme::light();
         let mut deck = demo_deck();
         let easyhome = "d:\\repo\\easyhome";
-        assert!(deck.tab_status(easyhome, theme).is_none(), "没跑过就没有状态");
+        assert!(
+            deck.tab_status(easyhome, theme).is_none(),
+            "没跑过就没有状态"
+        );
 
         deck.outcome.insert(easyhome.to_string(), Outcome::Failed);
         assert_eq!(deck.tab_status(easyhome, theme).unwrap().0, "失败");
@@ -3690,7 +4396,10 @@ mod tests {
         deck.queue
             .push_back(Candidate::new(easyhome, TaskAction::GradleDebug));
         assert!(
-            deck.tab_status(easyhome, theme).unwrap().0.starts_with("排队"),
+            deck.tab_status(easyhome, theme)
+                .unwrap()
+                .0
+                .starts_with("排队"),
             "排队时先说排队"
         );
 
@@ -3713,8 +4422,10 @@ mod tests {
     #[test]
     fn stopping_everything_also_drains_the_queue() {
         let mut deck = demo_deck();
-        deck.queue
-            .push_back(Candidate::new("d:\\repo\\easyhome", TaskAction::GradleDebug));
+        deck.queue.push_back(Candidate::new(
+            "d:\\repo\\easyhome",
+            TaskAction::GradleDebug,
+        ));
 
         deck.stop_all();
 
@@ -3755,6 +4466,7 @@ mod tests {
         let base = std::env::temp_dir().join("td-parallel");
         let _ = std::fs::remove_dir_all(&base);
         let mut deck = TaskDeck::new(Saved::default(), Vec::new(), crate::instance::idle());
+        deck.history_dir = base.join("history");
         let mut ids = Vec::new();
         for name in ["alpha", "beta"] {
             let dir = base.join(name);

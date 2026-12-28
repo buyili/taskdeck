@@ -5,6 +5,7 @@
 mod app;
 mod detector;
 mod env;
+mod history;
 mod icons;
 mod install;
 mod instance;

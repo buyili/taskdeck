@@ -233,6 +233,8 @@ git push origin v0.5.1
 - 设置：顶栏「设置」分四页——环境（dotnet 位置、工具链只读表、同时运行的任务数、Flutter 运行目标与运行方式两个开关）、集成（资源管理器右键菜单、配置与日志路径）、外观（主题三态，与顶栏按钮同源）、关于（版本、安装方式、检查更新）。内容区固定高度、只有它滚动，候选再多底部按钮也不会被挤出窗口。改动即时生效，没有保存 / 取消；结果就地显示在按钮上方一行，关窗时回填状态栏。dotnet 可手动挑 `dotnet.exe`（换机器、换安装位置、PATH 里没有时用），选完立刻重新检测全部工程；「跟随 PATH」改回自动。路径存在 `dotnet_path` 里，跟着配置文件走。同时运行的任务数（1–4）调高后排队任务立刻上车，调小不打断正在跑的，只在收口后按新上限补位
 - dotnet 候选列表：设置页直接列出环境里所有能找到的 `dotnet.exe`——`PATH` 的每个目录，加上 `Program Files`、`Program Files (x86)`、`%LOCALAPPDATA%\Microsoft\dotnet`、`DOTNET_ROOT`、`DOTNET_ROOT(x86)`。每条标出来源、SDK 版本（或多个版本）或「只有运行时」，有 SDK 的排前面，当前在用的标「当前」；点一下即切换，另有「重新扫描」。同一台机器上装了多个 .NET（比如用户目录下的 `~\.dotnet` 与 `C:\Program Files\dotnet`）时，不必知道路径也能挑到带 SDK 的那个
 - 任务执行：`cmd /c gradlew.bat …`、`cmd /c flutter.bat …`、`dotnet build|publish|clean …`、`cargo build|clean|run …`，标准输出与标准错误合并按行回显，错误行标红，退出码判定成功/失败
+- 自定义命令：每个工程可独立添加、编辑、删除命令按钮，配置按钮名、可执行程序和参数；参数按空格分隔并支持双引号分组，直接作为进程参数运行，不经 shell 展开。自定义命令同样进入任务队列并显示输出
+- 任务历史：顶栏「历史」查看最近 100 次任务的工程、动作、结果与耗时；可将历史日志载入控制台，或打开日志目录查看 / 导出文本日志。日志和索引保存在配置目录下的 `logs/`
 - 产物：「产物」分组一键在资源管理器里打开输出目录——Android 按当前模块定位到 `build\outputs\apk\debug|release`，Flutter 打开 `build\app\outputs\flutter-apk`（debug 与 release 的包同目录，一枚按钮）、`build\app\outputs\bundle\debug|release`、`build\web`、`build\windows\x64\runner\Debug|Release`，C# 打开 `bin\Debug`、`bin\Release`（只有一层框架子目录时自动进到 `net8.0-…` 里，直接看到 exe），Rust 打开 `target\debug`、`target\release`。目录还没生成时退到最近的已存在上级并在状态行说明，不弹错误框
 - 单工程互斥：同一工程同一时间只跑一个任务（Gradle 共用 `build\`、Cargo 共用 `target\`、Flutter 抢 `.dart_tool`，并行只会互相踩），不同工程可并行，上限默认 2 个、设置页可调 1–4
 - 并行与队列：超出上限的任务按 FIFO 排队，同工程同动作不重复入队；任务收口后自动补位，队首被别的车道挡住时先跳过去跑后面的，排队中的任务可单独取消。安装/运行这类要抢 adb 的任务走全局单车道。并行时输出行带 `[工程名] ` 前缀，日志总预算按活跃任务数均分（单任务保底 600 行），避免一个刷屏的把别的挤没
@@ -249,5 +251,3 @@ git push origin v0.5.1
 ## 待办
 
 - GBK 输出兜底（目前按 UTF-8 有损解码，中文 Windows 下 Gradle 的中文提示可能乱码）
-- 自定义命令面板与任务历史
-- 任务日志落盘与导出
