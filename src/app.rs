@@ -101,6 +101,10 @@ struct Job {
     rx: Receiver<RunEvent>,
     /// 已发出中止请求的时刻；`None` 表示还在正常跑。
     stopping: Option<Instant>,
+    /// 这次中止是为了重启：退出收口后用同一条运行动作自动重跑一次。
+    ///
+    /// 手动「中止任务 / 全部中止」会把它清掉——用户要停就停，不能偷偷又起一个。
+    restart_after_exit: bool,
 }
 
 #[derive(Default)]
@@ -790,6 +794,126 @@ impl TaskDeck {
         }
     }
 
+    /// 这个工程跑着的正是 `action` 的那个任务。「重启」按钮与重启调度都按它认：
+    /// C# 有 Debug / Release 两档运行，重启只能盯自己那一档，别串台。
+    fn run_job_for(&self, project: &str, action: TaskAction) -> Option<&Job> {
+        self.jobs
+            .iter()
+            .find(|job| job.project == project && job.action == action)
+    }
+
+    /// 点「重启」：停掉这个工程的运行实例，退出收口后用同一条命令自动重跑一遍。
+    ///
+    /// 没有实例在跑时等同于再跑一次；正跑着编译 / 安装（同一个 `build\`、`target\`）
+    /// 或已经请求中止时不硬来，免得两条进程互相踩。
+    fn restart_run(&mut self, action: TaskAction) {
+        let Some(index) = self.selected else { return };
+        let Some(project) = self.projects.get(index) else {
+            return;
+        };
+        if let Some(report) = self.env.get(&project.id) {
+            if !report.ready(project, action) {
+                self.status_line = format!("环境不满足：{}", report.warnings(project).join("；"));
+                return;
+            }
+        }
+        if action == TaskAction::FlutterRun && project.run_target.is_none() {
+            self.status_line =
+                "先选运行目标：点「刷新设备」列出设备，或在上面的下拉里挑一个".to_string();
+            return;
+        }
+        if let Some(job) = self.run_job_for(&project.id, action) {
+            if job.restart_after_exit {
+                self.status_line = format!("{} 正在重启，等新进程起来", action.label());
+                return;
+            }
+            if job.stopping.is_some() {
+                self.status_line = format!("{} 正在中止，等它退出后再重启", action.label());
+                return;
+            }
+            let id = job.id;
+            self.begin_restart(id);
+            return;
+        }
+        // 跑着的是别的任务（另一档运行 / 编译 / 安装）：等它收口，别去抢目录
+        if let Some(job) = self.job_for(&project.id) {
+            self.status_line = format!("{} 正在跑，等它结束再重启", job.action_label);
+            return;
+        }
+        // 已经排在队列里就让它按原顺序上车，别再塞一份
+        if self
+            .queue
+            .iter()
+            .any(|item| item.project == project.id && item.action == action)
+        {
+            self.status_line = format!("{} 已排队，等它起来", action.label());
+            return;
+        }
+        self.request(action);
+    }
+
+    /// 重启的第一步：给正在跑的任务打上标记并中止它，退出收口后由
+    /// `requeue_restart` 接着压回队列。
+    fn begin_restart(&mut self, id: u64) {
+        let Some((pid, label, project)) = self
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| (job.pid, job.action_label.clone(), job.project.clone()))
+        else {
+            return;
+        };
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+            job.restart_after_exit = true;
+            job.stopping = Some(Instant::now());
+        }
+        runner::stop(pid);
+        self.push_job_log(
+            &project,
+            Tone::Warn,
+            format!("正在重启 {label}：先停掉当前进程，退出后自动重跑"),
+        );
+        self.status_line = format!("{label} 正在重启");
+    }
+
+    /// 重启的第二步：旧进程收口后把同一条运行动作重新压进队列。
+    ///
+    /// 车位 / 设备车道仍交给调度层判定，重启不插队；工程没了或同动作已经在
+    /// 队列里时只提示，不再压第二份。
+    fn requeue_restart(&mut self, job: &Job) {
+        if !self
+            .projects
+            .iter()
+            .any(|project| project.id == job.project)
+        {
+            self.status_line = format!("工程已移除，取消重启 {}", job.action_label);
+            return;
+        }
+        let candidate = Candidate {
+            project: job.project.clone(),
+            action: job.action,
+            custom_id: job.custom_id,
+            // 目标没变，设备占用沿用旧任务算好的结论，别在这重新判一次
+            device: job.device,
+        };
+        if !schedule::accepts(
+            &self.active_candidates(),
+            &self.queued_candidates(),
+            &candidate,
+        ) {
+            self.status_line = format!("{} 已在运行或排队中，取消重启", job.action_label);
+            return;
+        }
+        self.push_job_log(
+            &job.project,
+            Tone::Normal,
+            format!("重启：重新启动 {}", job.action_label),
+        );
+        self.status_line = format!("{} 已重启", job.action_label);
+        self.log_filter = Some(job.project.clone());
+        self.queue.push_back(candidate);
+    }
+
     fn request_custom(&mut self, command_id: u64) {
         let Some(index) = self.selected else { return };
         let Some(project) = self.projects.get(index) else {
@@ -977,6 +1101,7 @@ impl TaskDeck {
             history_failed: false,
             rx,
             stopping: None,
+            restart_after_exit: false,
         });
         self.status_line = format!("{action_label} 已启动");
         Ok(())
@@ -1013,6 +1138,10 @@ impl TaskDeck {
         else {
             return;
         };
+        // 手动中止优先：正在重启路上的任务就此停下，不再自动重跑
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+            job.restart_after_exit = false;
+        }
         runner::stop(pid);
         if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
             job.stopping = Some(Instant::now());
@@ -1041,7 +1170,12 @@ impl TaskDeck {
             };
             let job = self.jobs.remove(at);
             let elapsed = job.started.elapsed().as_secs();
-            let text = format!("{} 已中止", job.action_label);
+            // 停不下来就别接着起新的：旧进程可能还占着 target\ / .dart_tool，硬起只会互相踩
+            let text = if job.restart_after_exit {
+                format!("{} 中止超时，已取消重启，请手动再点运行", job.action_label)
+            } else {
+                format!("{} 已中止", job.action_label)
+            };
             self.push_job_log(&job.project, Tone::Warn, text.clone());
             self.status_line = text.clone();
             self.outcome.insert(job.project.clone(), Outcome::Aborted);
@@ -1446,6 +1580,10 @@ impl TaskDeck {
     /// 想知道哪一路结束了、哪一路挂了，得扫一眼 tab 行就知道。
     fn tab_status(&self, project: &str, theme: cpui::Theme) -> Option<(String, cpui::Color)> {
         if let Some(job) = self.job_for(project) {
+            // 正在换进程：秒数没意义，直接说在重启
+            if job.restart_after_exit {
+                return Some(("重启".to_string(), theme.accent));
+            }
             let elapsed = job.started.elapsed().as_secs();
             return Some((format!("{elapsed}s"), theme.accent));
         }
@@ -1518,10 +1656,15 @@ impl TaskDeck {
                 job.action_label,
                 code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
             ),
+            Outcome::Aborted if job.restart_after_exit => {
+                format!("{} 已中止（重启），用时 {elapsed}s", job.action_label)
+            }
             Outcome::Aborted => format!("{} 已中止，用时 {elapsed}s", job.action_label),
         };
         let tone = match outcome {
             Outcome::Ok => Tone::Normal,
+            // 重启引起的中止是预期动作，别标成错误行
+            Outcome::Aborted if job.restart_after_exit => Tone::Warn,
             _ => Tone::Err,
         };
         self.push_job_log(&job.project, tone, text.clone());
@@ -1533,6 +1676,10 @@ impl TaskDeck {
             Outcome::Aborted => HistoryOutcome::Aborted,
         };
         self.record_history(&job, history_outcome, code, elapsed, &text);
+        // 重启：旧进程已经收口，现在才把同一条运行动作重新压回队列
+        if job.restart_after_exit {
+            self.requeue_restart(&job);
+        }
         // 空出一个位置，从队列里补下一个
         self.dispatch();
     }
@@ -2526,6 +2673,45 @@ impl TaskDeck {
                             {
                                 self.request(*action);
                             }
+                            // 运行类动作右侧多一枚「重启」：停掉当前进程，退出后自动重跑。
+                            // 该工程的运行任务在跑时其它按钮都按互斥置灰，只有这一枚反过来要能点。
+                            if action.is_run() {
+                                let live = self.run_job_for(&project.id, *action);
+                                let pending = live
+                                    .map(|job| job.restart_after_exit || job.stopping.is_some())
+                                    .unwrap_or(false);
+                                let busy_other = running_here && live.is_none();
+                                let restart_tooltip = if missing_target {
+                                    "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
+                                        .to_string()
+                                } else if pending {
+                                    format!("正在重启 {}，等新进程起来", invocation.display())
+                                } else if busy_other {
+                                    "这个工程正跑着别的任务，等它结束再重启".to_string()
+                                } else if live.is_some() {
+                                    format!(
+                                        "先停掉正在跑的实例，退出后立刻重跑：{}",
+                                        invocation.display()
+                                    )
+                                } else {
+                                    format!(
+                                        "没有正在跑的实例，点击等于再跑一次：{}",
+                                        invocation.display()
+                                    )
+                                };
+                                if ui
+                                    .button(if pending {
+                                        "重启中…"
+                                    } else {
+                                        action.restart_label()
+                                    })
+                                    .disabled(!ready || busy_other || pending)
+                                    .tooltip(restart_tooltip)
+                                    .clicked()
+                                {
+                                    self.restart_run(*action);
+                                }
+                            }
                         }
                     });
                 }
@@ -2576,9 +2762,19 @@ impl TaskDeck {
 
                 if let Some((job_id, started)) = here {
                     let elapsed = started.elapsed().as_secs();
+                    // 重启途中旧进程还没退干净：秒数没意义，先说清在换进程
+                    let restarting = self
+                        .jobs
+                        .iter()
+                        .any(|job| job.id == job_id && job.restart_after_exit);
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(format!("运行中 · {elapsed}s"))
-                            .text_color(theme.accent);
+                        if restarting {
+                            ui.text("重启中 · 已请求停掉当前进程，退出后自动重跑")
+                                .text_color(theme.warning);
+                        } else {
+                            ui.text(format!("运行中 · {elapsed}s"))
+                                .text_color(theme.accent);
+                        }
                         ui.spacer();
                         if ui.button("中止任务").danger().clicked() {
                             self.stop_job(job_id);
@@ -3714,6 +3910,7 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
         child_count,
         platforms,
         run_target,
+        runnable: detect.runnable,
     };
     let children = detect
         .children
@@ -3739,6 +3936,7 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
                 child_count: 0,
                 platforms: child.platforms,
                 run_target,
+                runnable: child.runnable,
             }
         })
         .collect();
@@ -3929,6 +4127,7 @@ mod tests {
             child_count,
             platforms: FlutterPlatforms::default(),
             run_target: None,
+            runnable: false,
         }
     }
 
@@ -4084,6 +4283,7 @@ mod tests {
             history_failed: false,
             rx,
             stopping: None,
+            restart_after_exit: false,
         }
     }
 
@@ -4217,6 +4417,100 @@ mod tests {
             Some(&Outcome::Aborted)
         );
         assert!(deck.logs.iter().any(|line| line.text.contains("已中止")));
+    }
+
+    /// 重启的第一步：标记 + 中止；第二步在旧任务收口后自己把同一条运行动作压回队列。
+    #[test]
+    fn restart_reruns_the_run_action_after_the_old_job_exits() {
+        let mut deck = demo_deck();
+        // 车位占满：重启的任务只能先进队列，测试不会真起进程
+        deck.parallel_limit = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut job = job_on("d:\\repo\\easyhome", TaskAction::CargoRun, rx);
+        job.restart_after_exit = true;
+        job.stopping = Some(Instant::now());
+        deck.jobs.push(job);
+        tx.send(RunEvent::Exit(Some(1))).ok();
+
+        deck.poll();
+
+        assert!(deck.jobs.is_empty(), "旧任务已经收口");
+        assert_eq!(deck.queue.len(), 1, "重启要重新排一次运行");
+        let queued = deck.queue.front().expect("队列里要有重启的任务");
+        assert_eq!(queued.project, "d:\\repo\\easyhome");
+        assert_eq!(queued.action, TaskAction::CargoRun);
+        assert!(
+            deck.logs.iter().any(|line| line.text.contains("已中止（重启）")),
+            "旧进程这次收口记成中止（重启）"
+        );
+        assert!(
+            deck.logs.iter().any(|line| line.text.contains("重启：重新启动")),
+            "队列里排上了新一轮"
+        );
+    }
+
+    /// 停不下来就不起新的：超时兜底要把重启计划一起取消。
+    #[test]
+    fn restart_times_out_without_rerunning() {
+        let mut deck = demo_deck();
+        deck.parallel_limit = 0;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut job = job_on("d:\\repo\\easyhome", TaskAction::CargoRun, rx);
+        job.restart_after_exit = true;
+        job.stopping = Instant::now().checked_sub(Duration::from_secs(5));
+        deck.jobs.push(job);
+
+        deck.settle_stopping();
+
+        assert!(deck.jobs.is_empty());
+        assert!(deck.queue.is_empty(), "中止超时后不该再起新的");
+        assert!(deck.logs.iter().any(|line| line.text.contains("已取消重启")));
+    }
+
+    /// 两档运行各自独立：Debug 在跑时点「重启 Release」不能把 Debug 停掉。
+    #[test]
+    fn restart_only_targets_its_own_configuration() {
+        let mut deck = demo_deck();
+        deck.selected = Some(2); // d:\repo\bridge\windowsreceiver（C#）
+        let id = deck.projects[2].id.clone();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        deck.jobs.push(job_on(&id, TaskAction::DotnetRun, rx));
+
+        deck.restart_run(TaskAction::DotnetRunRelease);
+
+        assert_eq!(deck.jobs.len(), 1);
+        assert!(deck.jobs[0].stopping.is_none(), "Debug 那档不该被停");
+        assert!(!deck.jobs[0].restart_after_exit);
+        assert!(deck.queue.is_empty(), "没跑起来的档不该排队");
+        assert!(
+            deck.status_line.contains("运行 Debug"),
+            "状态栏要指名是哪一档在跑：{}",
+            deck.status_line
+        );
+
+        // 点自己这一档才真停
+        deck.restart_run(TaskAction::DotnetRun);
+        assert!(deck.jobs[0].restart_after_exit);
+        assert!(deck.jobs[0].stopping.is_some());
+    }
+
+    /// 手动中止优先于重启计划：点了停止就真的停住，不会又偷偷起一个。
+    #[test]
+    fn a_manual_stop_drops_the_pending_restart() {
+        let mut deck = demo_deck();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let job = job_on("d:\\repo\\easyhome", TaskAction::CargoRun, rx);
+        let id = job.id;
+        deck.jobs.push(job);
+
+        deck.begin_restart(id);
+        assert!(deck.jobs[0].restart_after_exit, "重启要先打标记");
+
+        deck.stop_job(id);
+        assert!(
+            !deck.jobs[0].restart_after_exit,
+            "手动中止要把重启计划清掉"
+        );
     }
 
     #[test]
@@ -4493,6 +4787,7 @@ mod tests {
                 child_count: 0,
                 platforms: FlutterPlatforms::default(),
                 run_target: None,
+                runnable: false,
             });
             ids.push(id);
         }

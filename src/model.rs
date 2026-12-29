@@ -300,6 +300,9 @@ pub struct Project {
     /// 「运行」用的目标（仅 Flutter 有意义）：`flutter run -d <id>` 里的 `<id>`。
     /// 没有就是还没定，界面让用户先选，命令也不带 `-d`。
     pub run_target: Option<RunTarget>,
+    /// 识别出可以直接跑的入口。目前只有 C#/.NET 用到：`OutputType` 是 Exe / WinExe
+    /// 或 Web 工程才有「运行」按钮，类库和 `.sln` 入口只构建不给运行。
+    pub runnable: bool,
 }
 
 impl Project {
@@ -370,6 +373,8 @@ pub enum TaskAction {
     DotnetClean,
     DotnetBuildDebug,
     DotnetBuildRelease,
+    DotnetRun,
+    DotnetRunRelease,
     DotnetPublish,
     CargoClean,
     CargoBuildDebug,
@@ -396,6 +401,8 @@ impl TaskAction {
             TaskAction::DotnetClean => "清理",
             TaskAction::DotnetBuildDebug => "编译 Debug",
             TaskAction::DotnetBuildRelease => "编译 Release",
+            TaskAction::DotnetRun => "运行 Debug",
+            TaskAction::DotnetRunRelease => "运行 Release",
             TaskAction::DotnetPublish => "发布 Release",
             TaskAction::CargoClean => "清理",
             TaskAction::CargoBuildDebug => "编译 Debug",
@@ -424,6 +431,7 @@ impl TaskAction {
             | TaskAction::FlutterWindows => "构建",
             TaskAction::GradleInstallDebug | TaskAction::GradleInstallRelease => "安装",
             TaskAction::FlutterRun | TaskAction::CargoRun => "运行",
+            TaskAction::DotnetRun | TaskAction::DotnetRunRelease => "运行",
             TaskAction::DotnetPublish => "发布",
         }
     }
@@ -442,7 +450,24 @@ impl TaskAction {
     ///
     /// 判据直接用分组：以后再加「运行」类动作自动跟着走，不用回来补一行。
     pub fn wants_terminal(self) -> bool {
+        self.is_run()
+    }
+
+    /// 常驻的「运行」类动作：这类工程才给「重启」按钮——先停旧进程再起新的。
+    ///
+    /// 和 [`TaskAction::wants_terminal`] 同一个判据，抽成独立方法是为了界面与
+    /// 重启调度共用一处定义，别在两边各写一遍 `group() == "运行"`。
+    pub fn is_run(self) -> bool {
         self.group() == "运行"
+    }
+
+    /// 「重启」按钮的文案。C# 有 Debug / Release 两档运行，两枚按钮得带上配置才分得清。
+    pub fn restart_label(self) -> &'static str {
+        match self {
+            TaskAction::DotnetRun => "重启 Debug",
+            TaskAction::DotnetRunRelease => "重启 Release",
+            _ => "重启",
+        }
     }
 }
 
@@ -540,6 +565,8 @@ const DOTNET_ACTIONS: &[TaskAction] = &[
     TaskAction::DotnetClean,
     TaskAction::DotnetBuildDebug,
     TaskAction::DotnetBuildRelease,
+    TaskAction::DotnetRun,
+    TaskAction::DotnetRunRelease,
     TaskAction::DotnetPublish,
 ];
 
@@ -564,7 +591,13 @@ pub fn actions_for(project: &Project) -> Vec<TaskAction> {
                 .collect()
         }
         ProjectKind::Flutter => flutter_actions(project.platforms),
-        ProjectKind::DotNet => DOTNET_ACTIONS.to_vec(),
+        ProjectKind::DotNet => DOTNET_ACTIONS
+            .iter()
+            .copied()
+            // 类库和 `.sln` 入口跑 `dotnet run` 只会报 "project is not runnable"，
+            // 和 Rust 的纯库工程一样，不给运行按钮。
+            .filter(|a| !a.is_run() || project.runnable)
+            .collect(),
         ProjectKind::Rust => RUST_ACTIONS
             .iter()
             .copied()
@@ -843,6 +876,25 @@ pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Pa
                 }
             }
         }
+        TaskAction::DotnetRun | TaskAction::DotnetRunRelease => {
+            // `dotnet run` 不认位置参数：工程要写成 `--project <入口>`，否则会被当成
+            // 传给应用本身的参数。不写 `-c` 就是 Debug，Release 那枚显式带上。
+            let mut args: Vec<String> = vec!["run".to_string()];
+            if action == TaskAction::DotnetRunRelease {
+                args.push("-c".to_string());
+                args.push("Release".to_string());
+            }
+            if let Some(entry) = &project.entry {
+                args.push("--project".to_string());
+                args.push(entry.clone());
+            }
+            Invocation {
+                program: dotnet
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "dotnet".to_string()),
+                args,
+            }
+        }
         TaskAction::DotnetClean
         | TaskAction::DotnetBuildDebug
         | TaskAction::DotnetBuildRelease
@@ -957,6 +1009,11 @@ mod tests {
             child_count: 0,
             platforms: FlutterPlatforms::default(),
             run_target: None,
+            // 测试里按入口后缀近似：.csproj 当可运行，类库那种情况由单测手动改回 false
+            runnable: kind == ProjectKind::DotNet
+                && entry
+                    .map(|value| value.to_lowercase().ends_with(".csproj"))
+                    .unwrap_or(false),
         }
     }
 
@@ -989,10 +1046,78 @@ mod tests {
         for action in DOTNET_ACTIONS {
             assert!(!action.needs_device(), "{} 不该要求设备", action.label());
         }
+        // 可运行的工程给全套动作；类库少一枚「运行」
         assert_eq!(
             DOTNET_ACTIONS.len(),
-            actions_for(&project(ProjectKind::DotNet, None)).len()
+            actions_for(&project(ProjectKind::DotNet, Some("App.csproj"))).len()
         );
+        assert!(!actions_for(&project(ProjectKind::DotNet, None)).contains(&TaskAction::DotnetRun));
+    }
+
+    /// 两档运行各自一条命令：Debug 是默认配置，Release 显式带 `-c Release`。
+    #[test]
+    fn dotnet_run_release_uses_the_release_configuration() {
+        let demo = project(ProjectKind::DotNet, Some("App.csproj"));
+        assert_eq!(
+            invocation_with(&demo, TaskAction::DotnetRunRelease, None).display(),
+            "dotnet run -c Release --project App.csproj"
+        );
+        assert_eq!(
+            invocation_with(&demo, TaskAction::DotnetRunRelease, Some(Path::new("D:\\SDK\\dotnet.exe")))
+                .display(),
+            "D:\\SDK\\dotnet.exe run -c Release --project App.csproj"
+        );
+    }
+
+    /// 两档运行并排，按钮文案与重启文案都要分得清是谁。
+    #[test]
+    fn the_two_dotnet_run_buttons_are_told_apart() {
+        assert_eq!(TaskAction::DotnetRun.label(), "运行 Debug");
+        assert_eq!(TaskAction::DotnetRunRelease.label(), "运行 Release");
+        assert_eq!(TaskAction::DotnetRun.restart_label(), "重启 Debug");
+        assert_eq!(TaskAction::DotnetRunRelease.restart_label(), "重启 Release");
+        // 只有 C# 有两档，别的照旧一枚「重启」
+        assert_eq!(TaskAction::FlutterRun.restart_label(), "重启");
+        assert_eq!(TaskAction::CargoRun.restart_label(), "重启");
+    }
+
+    /// 运行走 `--project`：`dotnet run` 不吃位置参数，写错会当成传给应用的参数。
+    #[test]
+    fn dotnet_run_points_at_the_project() {
+        let demo = project(ProjectKind::DotNet, Some("App.csproj"));
+        assert_eq!(
+            invocation_with(&demo, TaskAction::DotnetRun, None).display(),
+            "dotnet run --project App.csproj"
+        );
+        // 设置里挑了 dotnet.exe 时照样用它
+        assert_eq!(
+            invocation_with(&demo, TaskAction::DotnetRun, Some(Path::new("D:\\SDK\\dotnet.exe")))
+                .display(),
+            "D:\\SDK\\dotnet.exe run --project App.csproj"
+        );
+        // 没识别出入口时退回裸 run，由 dotnet 在当前目录里自己找
+        assert_eq!(
+            invocation_with(&project(ProjectKind::DotNet, None), TaskAction::DotnetRun, None)
+                .display(),
+            "dotnet run"
+        );
+    }
+
+    /// Rust 的纯库、C# 的类库与 .sln 入口都不给运行：跑起来只会报错。
+    #[test]
+    fn library_and_solution_entries_have_no_run_button() {
+        let mut library = project(ProjectKind::DotNet, Some("Lib.csproj"));
+        library.runnable = false;
+        let actions = actions_for(&library);
+        assert!(!actions.contains(&TaskAction::DotnetRun));
+        assert!(!actions.contains(&TaskAction::DotnetRunRelease));
+        assert!(actions.contains(&TaskAction::DotnetBuildDebug), "类库仍要能编译");
+
+        let solution = project(ProjectKind::DotNet, Some("App.sln"));
+        let actions = actions_for(&solution);
+        assert!(!actions.contains(&TaskAction::DotnetRun));
+        assert!(!actions.contains(&TaskAction::DotnetRunRelease));
+        assert!(!solution.runnable, ".sln 只能构建不能运行");
     }
 
     #[test]
@@ -1286,9 +1411,40 @@ mod tests {
     fn only_run_actions_want_a_terminal() {
         assert!(TaskAction::FlutterRun.wants_terminal());
         assert!(TaskAction::CargoRun.wants_terminal());
+        assert!(TaskAction::DotnetRun.wants_terminal());
+        assert!(TaskAction::DotnetRunRelease.wants_terminal());
         assert!(!TaskAction::GradleDebug.wants_terminal());
         assert!(!TaskAction::FlutterApk.wants_terminal());
         assert!(!TaskAction::CargoBuildRelease.wants_terminal());
+        assert!(!TaskAction::DotnetPublish.wants_terminal());
+    }
+
+    /// 「重启」只挂在运行类动作上：编译 / 安装 / 清理没有常驻进程可重来。
+    #[test]
+    fn only_run_actions_are_restartable() {
+        assert!(TaskAction::FlutterRun.is_run());
+        assert!(TaskAction::CargoRun.is_run());
+        assert!(TaskAction::DotnetRun.is_run());
+        assert!(TaskAction::DotnetRunRelease.is_run());
+        for action in [
+            TaskAction::GradleClean,
+            TaskAction::GradleDebug,
+            TaskAction::GradleInstallDebug,
+            TaskAction::FlutterClean,
+            TaskAction::FlutterApk,
+            TaskAction::DotnetBuildDebug,
+            TaskAction::CargoBuildRelease,
+            TaskAction::Custom,
+        ] {
+            assert!(!action.is_run(), "{} 不该有重启", action.label());
+        }
+        // 两处判据同源：没必要给一个不是运行类的动作开终端窗口
+        for action in actions_for(&flutter_with(FlutterPlatforms {
+            android: true,
+            ..Default::default()
+        })) {
+            assert_eq!(action.is_run(), action.wants_terminal(), "{}", action.label());
+        }
     }
 
     /// 控制台窗口里跑的那一行要剥掉 `cmd /c`，否则会套成 `cmd /c cmd /c …`。

@@ -33,6 +33,8 @@ pub struct Detect {
     pub children: Vec<Detect>,
     /// 目标平台（仅 Flutter：按平台宿主目录扫出来）。
     pub platforms: FlutterPlatforms,
+    /// 有没有可以直接跑的入口（`.NET`：`OutputType` 是 Exe / WinExe 或 Web 工程）。
+    pub runnable: bool,
 }
 
 pub fn detect(root: &Path) -> Detect {
@@ -83,6 +85,7 @@ pub fn detect_pinned(root: &Path, pin: Option<&Path>) -> Detect {
         note: String::new(),
         children,
         platforms: FlutterPlatforms::default(),
+        runnable: false,
     }
 }
 
@@ -145,6 +148,7 @@ fn probe(root: &Path) -> Option<Detect> {
                 note,
                 children: Vec::new(),
                 platforms,
+                runnable: false,
             });
         }
     }
@@ -165,11 +169,12 @@ fn probe(root: &Path) -> Option<Detect> {
             note,
             children: Vec::new(),
             platforms: FlutterPlatforms::default(),
+            runnable: false,
         });
     }
 
     // 3. C#/.NET：目录里有 .csproj 或 .sln。
-    if let Some((entry, note)) = dotnet_entry(root) {
+    if let Some((entry, note, runnable)) = dotnet_entry(root) {
         return Some(Detect {
             kind: ProjectKind::DotNet,
             root: root.to_path_buf(),
@@ -178,6 +183,7 @@ fn probe(root: &Path) -> Option<Detect> {
             note,
             children: Vec::new(),
             platforms: FlutterPlatforms::default(),
+            runnable,
         });
     }
 
@@ -193,6 +199,7 @@ fn probe(root: &Path) -> Option<Detect> {
             note,
             children: Vec::new(),
             platforms: FlutterPlatforms::default(),
+            runnable: false,
         });
     }
 
@@ -200,7 +207,10 @@ fn probe(root: &Path) -> Option<Detect> {
 }
 
 /// 找 C# 工程的构建入口：优先唯一的 `.csproj`，没有就退回 `.sln`。
-fn dotnet_entry(root: &Path) -> Option<(String, String)> {
+///
+/// 返回（入口文件名、说明、能不能直接跑）。`.sln` 只能构建不能运行，
+/// `dotnet run` 必须落到具体工程上，所以那一档 `runnable` 恒为 false。
+fn dotnet_entry(root: &Path) -> Option<(String, String, bool)> {
     let Ok(entries) = fs::read_dir(root) else {
         return None;
     };
@@ -222,16 +232,49 @@ fn dotnet_entry(root: &Path) -> Option<(String, String)> {
     solutions.sort();
 
     if projects.len() == 1 {
-        return Some((projects.pop().expect("len == 1"), String::new()));
+        let name = projects.pop().expect("len == 1");
+        let runnable = csproj_is_runnable(&root.join(&name));
+        return Some((name, String::new(), runnable));
     }
     if projects.len() > 1 {
         let first = projects[0].clone();
+        let runnable = csproj_is_runnable(&root.join(&first));
         return Some((
             first,
             format!("{} 个 .csproj，默认用第一个", projects.len()),
+            runnable,
         ));
     }
-    solutions.pop().map(|name| (name, String::new()))
+    solutions.pop().map(|name| (name, String::new(), false))
+}
+
+/// 这个 `.csproj` 跑得起来吗：`OutputType` 是 `Exe` / `WinExe`，或者 Web 工程。
+///
+/// 类库（不写 `OutputType` 时 `Microsoft.NET.Sdk` 默认就是 Library）跑
+/// `dotnet run` 只会报 "project is not runnable"，按钮就别给。
+/// 只读文件头部的属性，不跑 MSBuild——探测阶段不能起子进程。
+fn csproj_is_runnable(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let lower = text.to_lowercase();
+    if lower.contains("microsoft.net.sdk.web") {
+        return true;
+    }
+    matches!(
+        tag_content(&lower, "outputtype"),
+        Some("exe") | Some("winexe")
+    )
+}
+
+/// 取 `<tag>值</tag>` 里的值（已转小写、去掉空白）；带条件的标签也能认。
+fn tag_content<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let start = text.find(&open)?;
+    let rest = &text[start + open.len()..];
+    let after_open = &rest[rest.find('>')? + 1..];
+    let value = &after_open[..after_open.find('<')?];
+    Some(value.trim())
 }
 
 /// Rust 工程的可执行目标，返回（默认可执行名，说明）。
@@ -393,6 +436,7 @@ fn unknown(root: &Path) -> Detect {
         note: reason,
         children: Vec::new(),
         platforms: FlutterPlatforms::default(),
+        runnable: false,
     }
 }
 
@@ -619,6 +663,46 @@ mod tests {
         let hit = detect(&scratch.root);
         assert_eq!(hit.kind, ProjectKind::DotNet);
         assert_eq!(hit.entry.as_deref(), Some("Solution.sln"));
+        assert!(!hit.runnable, ".sln 只能构建，跑不了 dotnet run");
+    }
+
+    /// `OutputType` 决定给不给「运行」：Exe / WinExe 与 Web 工程算可运行，
+    /// 类库（不写 OutputType 时默认就是 Library）不给，免得点了必然报错。
+    #[test]
+    fn dotnet_runnable_follows_output_type() {
+        let win = Scratch::new("dotnet-winexe");
+        win.write(
+            "Receiver.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>WinExe</OutputType>\n  </PropertyGroup>\n</Project>\n",
+        );
+        assert!(detect(&win.root).runnable);
+
+        let console = Scratch::new("dotnet-exe");
+        console.write(
+            "Tool.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType Condition=\"'$(Configuration)' == 'Debug'\">Exe</OutputType></PropertyGroup></Project>\n",
+        );
+        assert!(
+            detect(&console.root).runnable,
+            "带条件的 OutputType 也要认出来"
+        );
+
+        let web = Scratch::new("dotnet-web");
+        web.write(
+            "Api.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>\n",
+        );
+        assert!(detect(&web.root).runnable, "Web 工程不写 OutputType 也能跑");
+
+        let library = Scratch::new("dotnet-lib");
+        library.write(
+            "Core.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n",
+        );
+        assert!(
+            !detect(&library.root).runnable,
+            "没写 OutputType 的类库不该给运行"
+        );
     }
 
     #[test]

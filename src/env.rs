@@ -566,6 +566,7 @@ mod tests {
             child_count: 0,
             platforms: crate::model::FlutterPlatforms::default(),
             run_target: None,
+            runnable: false,
         }
     }
 
