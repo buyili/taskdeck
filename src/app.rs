@@ -2425,6 +2425,12 @@ impl TaskDeck {
             .map(|(i, p)| (i, p.display_name.clone(), p.kind))
             .collect();
 
+        // 分组与无法识别的工程不跑任务，底部状态行对它们没有意义，沿用原来不出的做法。
+        let normal = !container && project.kind != ProjectKind::Unknown;
+        // 按钮置灰与底部状态行都要看这两个：在滚动区外算一次，两边共用
+        let here = self.job_for(&project.id).map(|job| (job.id, job.started));
+        let running_here = here.is_some();
+        let waiting = self.queue_position(&project.id);
         ui.column()
             .w_fill()
             .h_fill()
@@ -2443,126 +2449,283 @@ impl TaskDeck {
                     .text_sm()
                     .text_color(theme.muted_foreground);
 
-                if container {
-                    ui.text(format!(
-                        "这个目录本身不是工程，里面并排放着 {} 个可构建的工程：",
-                        project.child_count
-                    ))
-                    .text_sm()
-                    .text_color(theme.muted_foreground);
-                    ui.flow().w_fill().gap(6).children(|ui| {
-                        for (kid_index, kid_name, kid_kind) in &kids {
-                            let label = format!("{}（{}）", kid_name, kid_kind.label());
-                            if ui.button(label).small().clicked() {
-                                self.selected = Some(*kid_index);
+                // 按钮区自己上下滚：控制台拉高或窗口变矮时，底下的自定义命令与产物还能滚到，
+                // 不再被裁掉；工程信息留在滚动区外，一眼看得出在操作哪个工程。
+                ui.scroll()
+                    .w_fill()
+                    .h_fill()
+                    .gap(10)
+                    .children(|ui| {
+                    if container {
+                        ui.text(format!(
+                            "这个目录本身不是工程，里面并排放着 {} 个可构建的工程：",
+                            project.child_count
+                        ))
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for (kid_index, kid_name, kid_kind) in &kids {
+                                let label = format!("{}（{}）", kid_name, kid_kind.label());
+                                if ui.button(label).small().clicked() {
+                                    self.selected = Some(*kid_index);
+                                }
                             }
-                        }
-                    });
-                    return;
-                }
-
-                if let Some(nested) = project.nested_hint() {
-                    ui.text(format!("构建根 {}", nested))
-                        .text_sm()
-                        .text_color(theme.muted_foreground);
-                }
-
-                if let Some(entry) = &project.entry {
-                    // C# 的入口是 .csproj/.sln 文件名，Rust 的是可执行目标名
-                    let label = if project.kind == ProjectKind::Rust {
-                        format!("可执行目标 {entry}")
-                    } else {
-                        format!("入口 {entry}")
-                    };
-                    ui.text(label)
-                        .text_sm()
-                        .text_color(theme.muted_foreground);
-                }
-
-                // Flutter 的按钮组是跟着平台长的，把扫到的平台亮出来，
-                // 按钮变少时用户一眼知道是因为这个工程没启用那个目标。
-                if project.kind == ProjectKind::Flutter {
-                    let labels = project.platforms.labels();
-                    if !labels.is_empty() {
-                        let unsupported = [
-                            project.platforms.ios.then_some("iOS"),
-                            project.platforms.macos.then_some("macOS"),
-                            project.platforms.linux.then_some("Linux"),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>();
-                        let mut line = format!("平台 {}", labels.join(" / "));
-                        if !unsupported.is_empty() {
-                            line.push_str(&format!(
-                                "（{} 需要在对应系统上构建）",
-                                unsupported.join("、")
-                            ));
-                        }
-                        ui.text(line).text_sm().text_color(theme.muted_foreground);
+                        });
+                        return;
                     }
-                }
 
-                if project.modules.len() > 1 {
-                    ui.text("目标模块").text_sm().text_color(theme.muted_foreground);
-                    ui.flow().w_fill().gap(6).children(|ui| {
-                        for module in &project.modules {
-                            let active = project.module.as_deref() == Some(module.name.as_str());
-                            let label = format!(
-                                "{} {}",
-                                module.name,
-                                if module.installable { "App" } else { "Lib" }
-                            );
-                            let button = ui.button(label).small();
-                            let button = if active { button.primary() } else { button.outline() };
-                            if button.clicked() {
-                                self.projects[index].module = Some(module.name.clone());
-                                self.persist();
-                            }
-                        }
-                    });
-                }
-
-                // 「运行」的目标：按钮上写「运行 · windows」，命令里带 -d windows。
-                // 只有一个静态目标时也留着这一行，用户能看到命令到底跑在哪。
-                if project.kind == ProjectKind::Flutter
-                    && project.platforms.mobile_or_desktop_here()
-                {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text("运行目标").text_sm().text_color(theme.muted_foreground);
-                        let options = self.target_options(&project);
-                        let mut value = project
-                            .run_target
-                            .as_ref()
-                            .map(|target| target.id.clone())
-                            .unwrap_or_default();
-                        if ui.select(&mut value, &options).small().changed() {
-                            self.set_run_target(index, &value);
-                            project.run_target = self.projects[index].run_target.clone();
-                        }
-                        if self.device_probe.is_some() {
-                            ui.text("查询中…").text_sm().text_color(theme.muted_foreground);
-                        } else if ui.button("刷新设备").small().outline().clicked() {
-                            self.begin_device_probe(index);
-                        }
-                    });
-                    if !self.devices_note.is_empty() {
-                        ui.text(self.devices_note.clone())
+                    if let Some(nested) = project.nested_hint() {
+                        ui.text(format!("构建根 {}", nested))
                             .text_sm()
                             .text_color(theme.muted_foreground);
                     }
-                }
 
-                if !project.note.is_empty() {
-                    ui.text(project.note.clone()).text_sm().text_color(theme.warning);
-                }
-                let custom_commands = self
-                    .custom_commands
-                    .get(&project.id)
-                    .cloned()
-                    .unwrap_or_default();
-                if project.kind == ProjectKind::Unknown {
-                    ui.text("无法识别该工程").text_color(theme.danger);
+                    if let Some(entry) = &project.entry {
+                        // C# 的入口是 .csproj/.sln 文件名，Rust 的是可执行目标名
+                        let label = if project.kind == ProjectKind::Rust {
+                            format!("可执行目标 {entry}")
+                        } else {
+                            format!("入口 {entry}")
+                        };
+                        ui.text(label)
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
+
+                    // Flutter 的按钮组是跟着平台长的，把扫到的平台亮出来，
+                    // 按钮变少时用户一眼知道是因为这个工程没启用那个目标。
+                    if project.kind == ProjectKind::Flutter {
+                        let labels = project.platforms.labels();
+                        if !labels.is_empty() {
+                            let unsupported = [
+                                project.platforms.ios.then_some("iOS"),
+                                project.platforms.macos.then_some("macOS"),
+                                project.platforms.linux.then_some("Linux"),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>();
+                            let mut line = format!("平台 {}", labels.join(" / "));
+                            if !unsupported.is_empty() {
+                                line.push_str(&format!(
+                                    "（{} 需要在对应系统上构建）",
+                                    unsupported.join("、")
+                                ));
+                            }
+                            ui.text(line).text_sm().text_color(theme.muted_foreground);
+                        }
+                    }
+
+                    if project.modules.len() > 1 {
+                        ui.text("目标模块").text_sm().text_color(theme.muted_foreground);
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for module in &project.modules {
+                                let active = project.module.as_deref() == Some(module.name.as_str());
+                                let label = format!(
+                                    "{} {}",
+                                    module.name,
+                                    if module.installable { "App" } else { "Lib" }
+                                );
+                                let button = ui.button(label).small();
+                                let button = if active { button.primary() } else { button.outline() };
+                                if button.clicked() {
+                                    self.projects[index].module = Some(module.name.clone());
+                                    self.persist();
+                                }
+                            }
+                        });
+                    }
+
+                    // 「运行」的目标：按钮上写「运行 · windows」，命令里带 -d windows。
+                    // 只有一个静态目标时也留着这一行，用户能看到命令到底跑在哪。
+                    if project.kind == ProjectKind::Flutter
+                        && project.platforms.mobile_or_desktop_here()
+                    {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("运行目标").text_sm().text_color(theme.muted_foreground);
+                            let options = self.target_options(&project);
+                            let mut value = project
+                                .run_target
+                                .as_ref()
+                                .map(|target| target.id.clone())
+                                .unwrap_or_default();
+                            if ui.select(&mut value, &options).small().changed() {
+                                self.set_run_target(index, &value);
+                                project.run_target = self.projects[index].run_target.clone();
+                            }
+                            if self.device_probe.is_some() {
+                                ui.text("查询中…").text_sm().text_color(theme.muted_foreground);
+                            } else if ui.button("刷新设备").small().outline().clicked() {
+                                self.begin_device_probe(index);
+                            }
+                        });
+                        if !self.devices_note.is_empty() {
+                            ui.text(self.devices_note.clone())
+                                .text_sm()
+                                .text_color(theme.muted_foreground);
+                        }
+                    }
+
+                    if !project.note.is_empty() {
+                        ui.text(project.note.clone()).text_sm().text_color(theme.warning);
+                    }
+                    let custom_commands = self
+                        .custom_commands
+                        .get(&project.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if project.kind == ProjectKind::Unknown {
+                        ui.text("无法识别该工程").text_color(theme.danger);
+                        ui.text("自定义命令").text_sm().text_color(theme.muted_foreground);
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for command in &custom_commands {
+                                let invocation = Invocation {
+                                    program: command.program.clone(),
+                                    args: command.args.clone(),
+                                };
+                                let button = ui
+                                    .button(command.label.clone())
+                                    .tooltip(invocation.display())
+                                    .disabled(self.job_for(&project.id).is_some());
+                                if button.clicked() {
+                                    self.request_custom(command.id);
+                                }
+                            }
+                            if ui.button("管理…").small().outline().clicked() {
+                                self.open_custom_dialog(&project.id);
+                            }
+                        });
+                        if ui.button("重新识别").small().clicked() {
+                            self.refresh(index);
+                        }
+                        return;
+                    }
+
+                    let warnings = self
+                        .env
+                        .get(&project.id)
+                        .map(|report| report.warnings(&project))
+                        .unwrap_or_default();
+                    for warning in &warnings {
+                        ui.text(format!("⚠ {warning}"))
+                            .text_sm()
+                            .text_color(theme.warning);
+                    }
+
+                    ui.separator();
+
+                    // 只禁用「这个工程自己在跑」的任务：别的工程在跑不再连带拉灰，
+                    // 满了也只是排队，由调度层决定什么时候上车。
+                    let report = self.env.get(&project.id).cloned();
+
+                    let actions = model::actions_for(&project);
+                    let mut groups: Vec<&'static str> = Vec::new();
+                    for action in &actions {
+                        if !groups.contains(&action.group()) {
+                            groups.push(action.group());
+                        }
+                    }
+
+                    for group in groups {
+                        ui.text(group).text_sm().text_color(theme.muted_foreground);
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for action in actions.iter().filter(|a| a.group() == group) {
+                                // 没定目标就不知道该往哪跑，按钮先置灰，理由写在 tooltip 里
+                                let missing_target = *action == model::TaskAction::FlutterRun
+                                    && project.run_target.is_none();
+                                let ready = !missing_target
+                                    && report
+                                        .as_ref()
+                                        .map(|report| report.ready(&project, *action))
+                                        .unwrap_or(false);
+                                let disabled = !ready || running_here;
+                                let invocation =
+                                    model::invocation_with(&project, *action, self.dotnet_path.as_deref());
+                                // 桌面目标还要 VS 的 C++ 工具链，环境检测里没查这一项，
+                                // 就在按钮上先说清楚，免得点了才发现构建不了。
+                                let desktop = *action == model::TaskAction::FlutterWindows
+                                    || (*action == model::TaskAction::FlutterRun
+                                        && project
+                                            .run_target
+                                            .as_ref()
+                                            .map(|target| target.kind == model::RunTargetKind::Windows)
+                                            .unwrap_or(false));
+                                let mut tooltip = if desktop {
+                                    format!("{}（需要 Visual Studio 的 C++ 桌面开发工作负载）", invocation.display())
+                                } else {
+                                    invocation.display()
+                                };
+                                if missing_target {
+                                    tooltip = "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
+                                        .to_string();
+                                }
+                                // 位置满了不是不能点，是点了排队——在按钮提示里说清楚
+                                if running_here {
+                                    tooltip.push_str("（该工程的任务正在运行）");
+                                } else if self.jobs.len() >= self.parallel_limit {
+                                    tooltip.push_str(&format!(
+                                        "（同时运行已满 {} 个，点击会排队）",
+                                        self.parallel_limit
+                                    ));
+                                }
+                                // 按钮上直接写目标：`运行 · windows` / `运行 · R58M12A…`
+                                let label = match (&project.run_target, *action) {
+                                    (Some(target), model::TaskAction::FlutterRun) => {
+                                        format!("运行 · {}", target.label())
+                                    }
+                                    _ => action.label().to_string(),
+                                };
+                                if ui
+                                    .button(label)
+                                    .disabled(disabled)
+                                    .tooltip(tooltip)
+                                    .clicked()
+                                {
+                                    self.request(*action);
+                                }
+                                // 运行类动作右侧多一枚「重启」：停掉当前进程，退出后自动重跑。
+                                // 该工程的运行任务在跑时其它按钮都按互斥置灰，只有这一枚反过来要能点。
+                                if action.is_run() {
+                                    let live = self.run_job_for(&project.id, *action);
+                                    let pending = live
+                                        .map(|job| job.restart_after_exit || job.stopping.is_some())
+                                        .unwrap_or(false);
+                                    let busy_other = running_here && live.is_none();
+                                    let restart_tooltip = if missing_target {
+                                        "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
+                                            .to_string()
+                                    } else if pending {
+                                        format!("正在重启 {}，等新进程起来", invocation.display())
+                                    } else if busy_other {
+                                        "这个工程正跑着别的任务，等它结束再重启".to_string()
+                                    } else if live.is_some() {
+                                        format!(
+                                            "先停掉正在跑的实例，退出后立刻重跑：{}",
+                                            invocation.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "没有正在跑的实例，点击等于再跑一次：{}",
+                                            invocation.display()
+                                        )
+                                    };
+                                    if ui
+                                        .button(if pending {
+                                            "重启中…"
+                                        } else {
+                                            action.restart_label()
+                                        })
+                                        .disabled(!ready || busy_other || pending)
+                                        .tooltip(restart_tooltip)
+                                        .clicked()
+                                    {
+                                        self.restart_run(*action);
+                                    }
+                                }
+                            }
+                        });
+                    }
+
                     ui.text("自定义命令").text_sm().text_color(theme.muted_foreground);
                     ui.flow().w_fill().gap(6).children(|ui| {
                         for command in &custom_commands {
@@ -2573,7 +2736,7 @@ impl TaskDeck {
                             let button = ui
                                 .button(command.label.clone())
                                 .tooltip(invocation.display())
-                                .disabled(self.job_for(&project.id).is_some());
+                                .disabled(running_here);
                             if button.clicked() {
                                 self.request_custom(command.id);
                             }
@@ -2582,223 +2745,73 @@ impl TaskDeck {
                             self.open_custom_dialog(&project.id);
                         }
                     });
-                    if ui.button("重新识别").small().clicked() {
-                        self.refresh(index);
-                    }
-                    return;
-                }
 
-                let warnings = self
-                    .env
-                    .get(&project.id)
-                    .map(|report| report.warnings(&project))
-                    .unwrap_or_default();
-                for warning in &warnings {
-                    ui.text(format!("⚠ {warning}"))
-                        .text_sm()
-                        .text_color(theme.warning);
-                }
-
-                ui.separator();
-
-                // 只禁用「这个工程自己在跑」的任务：别的工程在跑不再连带拉灰，
-                // 满了也只是排队，由调度层决定什么时候上车。
-                let here = self.job_for(&project.id).map(|job| (job.id, job.started));
-                let running_here = here.is_some();
-                let waiting = self.queue_position(&project.id);
-                let report = self.env.get(&project.id).cloned();
-
-                let actions = model::actions_for(&project);
-                let mut groups: Vec<&'static str> = Vec::new();
-                for action in &actions {
-                    if !groups.contains(&action.group()) {
-                        groups.push(action.group());
-                    }
-                }
-
-                for group in groups {
-                    ui.text(group).text_sm().text_color(theme.muted_foreground);
-                    ui.flow().w_fill().gap(6).children(|ui| {
-                        for action in actions.iter().filter(|a| a.group() == group) {
-                            // 没定目标就不知道该往哪跑，按钮先置灰，理由写在 tooltip 里
-                            let missing_target = *action == model::TaskAction::FlutterRun
-                                && project.run_target.is_none();
-                            let ready = !missing_target
-                                && report
-                                    .as_ref()
-                                    .map(|report| report.ready(&project, *action))
-                                    .unwrap_or(false);
-                            let disabled = !ready || running_here;
-                            let invocation =
-                                model::invocation_with(&project, *action, self.dotnet_path.as_deref());
-                            // 桌面目标还要 VS 的 C++ 工具链，环境检测里没查这一项，
-                            // 就在按钮上先说清楚，免得点了才发现构建不了。
-                            let desktop = *action == model::TaskAction::FlutterWindows
-                                || (*action == model::TaskAction::FlutterRun
-                                    && project
-                                        .run_target
-                                        .as_ref()
-                                        .map(|target| target.kind == model::RunTargetKind::Windows)
-                                        .unwrap_or(false));
-                            let mut tooltip = if desktop {
-                                format!("{}（需要 Visual Studio 的 C++ 桌面开发工作负载）", invocation.display())
-                            } else {
-                                invocation.display()
-                            };
-                            if missing_target {
-                                tooltip = "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
-                                    .to_string();
-                            }
-                            // 位置满了不是不能点，是点了排队——在按钮提示里说清楚
-                            if running_here {
-                                tooltip.push_str("（该工程的任务正在运行）");
-                            } else if self.jobs.len() >= self.parallel_limit {
-                                tooltip.push_str(&format!(
-                                    "（同时运行已满 {} 个，点击会排队）",
-                                    self.parallel_limit
-                                ));
-                            }
-                            // 按钮上直接写目标：`运行 · windows` / `运行 · R58M12A…`
-                            let label = match (&project.run_target, *action) {
-                                (Some(target), model::TaskAction::FlutterRun) => {
-                                    format!("运行 · {}", target.label())
-                                }
-                                _ => action.label().to_string(),
-                            };
-                            if ui
-                                .button(label)
-                                .disabled(disabled)
-                                .tooltip(tooltip)
-                                .clicked()
-                            {
-                                self.request(*action);
-                            }
-                            // 运行类动作右侧多一枚「重启」：停掉当前进程，退出后自动重跑。
-                            // 该工程的运行任务在跑时其它按钮都按互斥置灰，只有这一枚反过来要能点。
-                            if action.is_run() {
-                                let live = self.run_job_for(&project.id, *action);
-                                let pending = live
-                                    .map(|job| job.restart_after_exit || job.stopping.is_some())
-                                    .unwrap_or(false);
-                                let busy_other = running_here && live.is_none();
-                                let restart_tooltip = if missing_target {
-                                    "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
-                                        .to_string()
-                                } else if pending {
-                                    format!("正在重启 {}，等新进程起来", invocation.display())
-                                } else if busy_other {
-                                    "这个工程正跑着别的任务，等它结束再重启".to_string()
-                                } else if live.is_some() {
-                                    format!(
-                                        "先停掉正在跑的实例，退出后立刻重跑：{}",
-                                        invocation.display()
-                                    )
+                    let artifacts = model::artifacts_for(&project);
+                    if !artifacts.is_empty() {
+                        ui.text("产物").text_sm().text_color(theme.muted_foreground);
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for artifact in &artifacts {
+                                let exists = artifact.path.is_dir();
+                                let tooltip = if exists {
+                                    format!("在资源管理器里打开 {}", artifact.path.display())
                                 } else {
-                                    format!(
-                                        "没有正在跑的实例，点击等于再跑一次：{}",
-                                        invocation.display()
-                                    )
+                                    format!("{} 还没生成", artifact.path.display())
                                 };
                                 if ui
-                                    .button(if pending {
-                                        "重启中…"
-                                    } else {
-                                        action.restart_label()
-                                    })
-                                    .disabled(!ready || busy_other || pending)
-                                    .tooltip(restart_tooltip)
+                                    .button(artifact.label)
+                                    .tooltip(tooltip)
                                     .clicked()
                                 {
-                                    self.restart_run(*action);
+                                    self.open_artifact(artifact);
                                 }
                             }
-                        }
-                    });
-                }
+                        });
+                    }
 
-                ui.text("自定义命令").text_sm().text_color(theme.muted_foreground);
-                ui.flow().w_fill().gap(6).children(|ui| {
-                    for command in &custom_commands {
-                        let invocation = Invocation {
-                            program: command.program.clone(),
-                            args: command.args.clone(),
-                        };
-                        let button = ui
-                            .button(command.label.clone())
-                            .tooltip(invocation.display())
-                            .disabled(running_here);
-                        if button.clicked() {
-                            self.request_custom(command.id);
-                        }
-                    }
-                    if ui.button("管理…").small().outline().clicked() {
-                        self.open_custom_dialog(&project.id);
-                    }
                 });
 
-                let artifacts = model::artifacts_for(&project);
-                if !artifacts.is_empty() {
-                    ui.text("产物").text_sm().text_color(theme.muted_foreground);
-                    ui.flow().w_fill().gap(6).children(|ui| {
-                        for artifact in &artifacts {
-                            let exists = artifact.path.is_dir();
-                            let tooltip = if exists {
-                                format!("在资源管理器里打开 {}", artifact.path.display())
+                if normal {
+                    ui.separator();
+                    if let Some((job_id, started)) = here {
+                        let elapsed = started.elapsed().as_secs();
+                        // 重启途中旧进程还没退干净：秒数没意义，先说清在换进程
+                        let restarting = self
+                            .jobs
+                            .iter()
+                            .any(|job| job.id == job_id && job.restart_after_exit);
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if restarting {
+                                ui.text("重启中 · 已请求停掉当前进程，退出后自动重跑")
+                                    .text_color(theme.warning);
                             } else {
-                                format!("{} 还没生成", artifact.path.display())
-                            };
-                            if ui
-                                .button(artifact.label)
-                                .tooltip(tooltip)
-                                .clicked()
-                            {
-                                self.open_artifact(artifact);
+                                ui.text(format!("运行中 · {elapsed}s"))
+                                    .text_color(theme.accent);
                             }
-                        }
-                    });
-                }
-
-                ui.spacer();
-
-                if let Some((job_id, started)) = here {
-                    let elapsed = started.elapsed().as_secs();
-                    // 重启途中旧进程还没退干净：秒数没意义，先说清在换进程
-                    let restarting = self
-                        .jobs
-                        .iter()
-                        .any(|job| job.id == job_id && job.restart_after_exit);
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if restarting {
-                            ui.text("重启中 · 已请求停掉当前进程，退出后自动重跑")
-                                .text_color(theme.warning);
-                        } else {
-                            ui.text(format!("运行中 · {elapsed}s"))
-                                .text_color(theme.accent);
-                        }
-                        ui.spacer();
-                        if ui.button("中止任务").danger().clicked() {
-                            self.stop_job(job_id);
-                        }
-                    });
-                } else if let Some(ahead) = waiting {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(if ahead == 0 {
-                            "排队中 · 下一个就轮到".to_string()
-                        } else {
-                            format!("排队中 · 前面还有 {ahead} 个任务")
-                        })
-                        .text_sm()
-                        .text_color(theme.muted_foreground);
-                        ui.spacer();
-                        if ui.button("取消排队").small().clicked() {
-                            self.queue.retain(|item| item.project != project.id);
-                            self.status_line = "已取消排队".to_string();
-                        }
-                    });
-                } else {
-                    ui.text(self.status_line.clone())
-                        .text_sm()
-                        .text_color(theme.muted_foreground);
+                            ui.spacer();
+                            if ui.button("中止任务").danger().clicked() {
+                                self.stop_job(job_id);
+                            }
+                        });
+                    } else if let Some(ahead) = waiting {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(if ahead == 0 {
+                                "排队中 · 下一个就轮到".to_string()
+                            } else {
+                                format!("排队中 · 前面还有 {ahead} 个任务")
+                            })
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                            ui.spacer();
+                            if ui.button("取消排队").small().clicked() {
+                                self.queue.retain(|item| item.project != project.id);
+                                self.status_line = "已取消排队".to_string();
+                            }
+                        });
+                    } else {
+                        ui.text(self.status_line.clone())
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    }
                 }
             });
     }
