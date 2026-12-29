@@ -6,6 +6,10 @@ TaskDeck 各版本的变化。格式参照 [Keep a Changelog](https://keepachang
 
 ## [未发布]
 
+### 变更
+
+- 发版时 Release 正文直接取 `CHANGELOG.md` 里对应版本的小节，workflow 里不再另写一份说明。
+
 ## [0.6.0] — 2026-12-29
 
 ### 新增

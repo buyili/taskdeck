@@ -76,6 +76,50 @@ jobs:
           }
           Write-Host "产物校验通过（$version）"
 
+      - name: 从 CHANGELOG 取本版正文
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # 版本号只有 Cargo.toml 一处来源，手动触发试跑时也取得到
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Cargo.toml 里没找到 version' }
+          $version = $Matches[1]
+
+          # 标题兼容 `## [0.6.0] — 日期` 与早期的 `## 0.3.17 — 日期` 两种写法
+          $lines = Get-Content CHANGELOG.md
+          $pattern = '^##\s*\[?' + [regex]::Escape($version) + '\]?(\s|$)'
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match $pattern) { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "CHANGELOG.md 里没找到 $version 这一版，发版前先把「未发布」整段挪到版本标题下" }
+
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^##\s') { $end = $i; break }
+          }
+
+          # 标题去掉 Keep a Changelog 的方括号，`## [0.6.0] — 日期` 在 Release 页会原样把中括号显示出来
+          $heading = $lines[$start] -replace '\[', '' -replace '\]', ''
+          # 注意空小节时 $start+1 > $end-1，倒序区间会被 PowerShell 反向取出来，先判长度
+          $detail = if ($end -gt $start + 1) { $lines[($start + 1)..($end - 1)] } else { @() }
+          if (-not (($detail -join '').Trim())) { throw "$version 的小节是空的，Release 正文没内容可发" }
+          $section = ($heading + "`n" + ($detail -join "`n")).Trim()
+
+          # 末尾附下载指引；PowerShell 的 here-string 收尾必须顶格，会撞坏 YAML 缩进，所以用数组拼
+          $hint = @(
+            '安装版：下载 `TaskDeck-*-setup.exe`，装到 `%ProgramFiles%\TaskDeck`。',
+            '便携版：下载 `TaskDeck-*-x64.zip`，解压即用（程序内「检查更新」会按当前形态自己挑包）。',
+            '',
+            '每个产物旁边有 `.sha256`，可用来核对下载是否完整。'
+          ) -join "`n"
+
+          $body = $section + "`n`n" + $hint
+          Set-Content -Path release-notes.md -Value $body -Encoding utf8
+          Write-Host "Release 正文（$version）："
+          Write-Host $body
+
       - name: 留存产物（手动触发）
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
@@ -97,12 +141,8 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           # 不用 generate_release_notes：GitHub 不允许它和 body 同时给
-          body: |
-            安装版：下载 `TaskDeck-*-setup.exe`，装到 `%ProgramFiles%\TaskDeck`。
-            便携版：下载 `TaskDeck-*-x64.zip`，解压即用（程序内「检查更新」会按当前形态自己挑包）。
-
-            每个产物旁边有 `.sha256`，可用来核对下载是否完整。
-            本版变更见 tag `${{ github.ref_name }}` 对应的提交记录。
+          # 正文来自 CHANGELOG.md 对应版本小节（上一步写好的文件），不再在 workflow 里另写一份
+          body_path: release-notes.md
           files: |
             dist/*-x64.zip
             dist/*-setup.exe
