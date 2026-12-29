@@ -1785,7 +1785,7 @@ impl TaskDeck {
             .dialog("custom")
             .title(format!("{project_name} · 自定义命令"))
             .children(|ui| {
-                ui.column().w(560.0).gap(8).children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
                     if commands.is_empty() {
                         ui.text("还没有自定义命令").text_sm();
                     }
@@ -1933,7 +1933,7 @@ impl TaskDeck {
         let mut show = None;
         let muted = ui.theme().muted_foreground;
         let _ = ui.dialog("history").title("任务历史").children(|ui| {
-            ui.column().w(620.0).gap(8).children(|ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
                 if self.history.is_empty() {
                     ui.empty("还没有已完成的任务")
                         .description("任务完成后会自动记录日志和结果");
@@ -2972,7 +2972,7 @@ impl TaskDeck {
         let mut rerun: Option<PathBuf> = None;
 
         let _ = ui.dialog("update").title("检查更新").children(|ui| {
-            ui.column().w(620.0).gap(10).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("当前版本")
                         .text_sm()
@@ -3077,9 +3077,8 @@ impl TaskDeck {
                     }
                 }
 
-                // 弹窗内 justify_end / spacer / items_end 都会算错可用宽度把按钮挤到裁剪区外，
-                // 这里固定宽度 + 左对齐，保证按钮永远完整可见
-                ui.row().w(600.0).gap(8).children(|ui| {
+                // 行宽跟着内容列走，按钮左对齐，别再写死超过弹窗内宽的宽度
+                ui.row().w_fill().gap(8).children(|ui| {
                     match &self.update {
                         UpdateUi::Available(release) => {
                             if ui.button("稍后").clicked() {
