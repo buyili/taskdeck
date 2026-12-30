@@ -43,6 +43,8 @@
 | E_SelectProject | 点击列表项 |
 | E_RefreshProject | 重新识别（单个 / 全部） |
 | E_ChangeModule | 切换 Android 模块 |
+| E_ChangeInstallDevice | 切换 Android 安装设备（下拉选「自动」或某一台） |
+| E_RefreshInstallDevices | 点「刷新设备」，起一次 `adb devices -l` |
 | E_ClickTask | 点击任务按钮 |
 | E_ClickStop | 请求中止 |
 | E_StopConfirmed | 确认中止 |
@@ -90,6 +92,13 @@
    不在列表：写入列表并识别（同 E_AddProject），状态行给出识别结果。窗口同时被拉到前台。
    收路径时界面可能空闲未重绘，靠 `ui.waker()` 唤醒一帧再处理。
 
+9. 选择安装设备（仅 Android）
+   `P_Ready / P_EnvWarn` → E_RefreshInstallDevices → 起一次 `adb devices -l`（后台子进程，
+   不进队列、不占设备车道、不改变工程状态）→ 结果落地：`P_Ready / P_EnvWarn` 不变，
+   「安装设备」下拉多出设备项，状态行给出查到几台 / 为什么没有。
+   → E_ChangeInstallDevice（选中某一台或改回「自动」）→ 写配置，状态与按钮不变；
+   选中设备后若对应模式的 APK 还没生成，两枚安装按钮进入禁用并提示先编译。
+
 ## 状态跳转表
 
 | 当前状态 | 事件 | 目标状态 | 行为 |
@@ -104,6 +113,8 @@
 | P_EnvWarn | E_ClickTask（禁用按钮） | 不变 | 无响应 |
 | P_Queued | 空出位置且车道允许 | P_Running | 从队列补位，记开始时间 |
 | P_Queued | E_CancelQueue | P_Ready | 从队列摘掉，恢复按钮 |
+| P_Ready / P_EnvWarn | E_ChangeInstallDevice | 不变 | 写配置；选中设备而 APK 未生成时安装按钮置灰 |
+| P_Ready / P_EnvWarn | E_RefreshInstallDevices | 不变 | 后台查 `adb devices -l`，只更新下拉与说明 |
 | P_Running | E_ProcessExitOk | P_Success | 记录耗时，解析产物 |
 | P_Running | E_ProcessExitErr | P_Failed | 定位首个错误行 |
 | P_Running | E_StopConfirmed | P_Aborted | 终止该任务的进程树，其它任务不受影响 |

@@ -270,6 +270,97 @@ fn kind_of(target_platform: &str, platform_type: &str) -> RunTargetKind {
     }
 }
 
+/// `adb devices -l` 里的一台设备。
+///
+/// 只留安装用得上的三样：序列号（`adb -s` 要它）、型号（给人看）、状态
+/// （`unauthorized` / `offline` 的设备装不上，只列出来让用户知道为什么少了一台）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdbDevice {
+    pub serial: String,
+    /// `model:` 字段，没有就是空串；下划线换成空格。
+    pub model: String,
+    /// adb 报的状态原文，例如 `device`、`unauthorized`、`offline`。
+    pub state: String,
+}
+
+impl AdbDevice {
+    /// 可安装：adb 报的是 `device`。未授权、离线、恢复模式都装不上。
+    pub fn ready(&self) -> bool {
+        self.state.eq_ignore_ascii_case("device")
+    }
+
+    /// 下拉与状态行里的名字：有型号就写型号，再带上序列号便于区分同型号的两台。
+    pub fn label(&self) -> String {
+        if self.model.trim().is_empty() {
+            self.serial.clone()
+        } else {
+            format!("{}（{}）", self.model, self.serial)
+        }
+    }
+
+    /// 状态的中文说法：`unauthorized` / `offline` 这类要解释一下，否则用户不知道去哪授权。
+    pub fn state_label(&self) -> &'static str {
+        match self.state.to_ascii_lowercase().as_str() {
+            "device" => "已连接",
+            "unauthorized" => "未授权",
+            "offline" => "离线",
+            "bootloader" => "fastboot 模式",
+            "recovery" => "恢复模式",
+            "authorizing" => "等待授权",
+            _ => "不可用",
+        }
+    }
+}
+
+/// adb 会认的状态词。只认这些，是为了把 `adb server version …` 这类提示行挡在外面：
+/// 它们的第二个词（`server`）不在表里，不会被当成设备。
+const ADB_STATES: &[&str] = &[
+    "device",
+    "offline",
+    "unauthorized",
+    "bootloader",
+    "recovery",
+    "sideload",
+    "authorizing",
+    "connecting",
+    "no",
+    "unknown",
+];
+
+/// 解析 `adb devices -l` 的输出。
+///
+/// 表头 `List of devices attached`、`* daemon not running…` 这类噪声行直接跳过；
+/// 一行一台设备，格式是 `序列号 状态 [product:… model:… device:… transport_id:…]`。
+pub fn parse_adb_devices(text: &str) -> Vec<AdbDevice> {
+    let mut out: Vec<AdbDevice> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('*') || line.starts_with("List of devices") {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(serial) = parts.next() else { continue };
+        let Some(state) = parts.next() else { continue };
+        if !ADB_STATES.iter().any(|known| state.eq_ignore_ascii_case(known)) {
+            continue;
+        }
+        let model = parts
+            .filter_map(|field| field.strip_prefix("model:"))
+            .next()
+            .map(|value| value.replace('_', " "))
+            .unwrap_or_default();
+        if out.iter().any(|known| known.serial == serial) {
+            continue;
+        }
+        out.push(AdbDevice {
+            serial: serial.to_string(),
+            model,
+            state: state.to_string(),
+        });
+    }
+    out
+}
+
 /// 一个被管理的工程。
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -303,6 +394,9 @@ pub struct Project {
     /// 识别出可以直接跑的入口。目前只有 C#/.NET 用到：`OutputType` 是 Exe / WinExe
     /// 或 Web 工程才有「运行」按钮，类库和 `.sln` 入口只构建不给运行。
     pub runnable: bool,
+    /// 「安装」的目标设备序列号（`adb -s <serial>`）。只存序列号，
+    /// 设备拔掉后照样留着，下次插上还是它；`None` 表示不指定，交给 Gradle 装到所有设备。
+    pub install_device: Option<String>,
 }
 
 impl Project {
@@ -444,6 +538,15 @@ impl TaskAction {
                 | TaskAction::GradleInstallRelease
                 | TaskAction::FlutterRun
         )
+    }
+
+    /// 安装类动作装的是哪一档产物：对应 `build/outputs/apk/<模式>` 那个目录。
+    pub fn install_mode(self) -> Option<&'static str> {
+        match self {
+            TaskAction::GradleInstallDebug => Some("debug"),
+            TaskAction::GradleInstallRelease => Some("release"),
+            _ => None,
+        }
     }
 
     /// 会常驻、要按键交互的动作：放独立控制台窗口里跑（`flutter run` 按 r 热重载、q 退出）。
@@ -638,27 +741,78 @@ pub fn refine_artifact(artifact: &Artifact) -> PathBuf {
     }
 }
 
+/// Android 模块自己的目录：`:app` → `<根>/app`，`:feature:chat` → `<根>/feature/chat`，
+/// 没有模块（单模块工程）就是构建根。
+pub fn android_module_dir(project: &Project) -> PathBuf {
+    match &project.module {
+        Some(module) => {
+            let mut path = project.build_root.clone();
+            for part in module
+                .trim_start_matches(':')
+                .split(':')
+                .filter(|part| !part.is_empty())
+            {
+                path.push(part);
+            }
+            path
+        }
+        None => project.build_root.clone(),
+    }
+}
+
+/// 某个构建模式（`debug` / `release`）下已经生成的主 APK。
+///
+/// 按设备安装走 `adb install`，要的是现成的包，所以只找构建目录里已有的：
+/// 目录里可能还混着 `androidTest` 的包与拆分包，优先 `<模块>-<模式>.apk` 这个通用包，
+/// 没有就取排序第一个。一个都没生成时返回 `None`，由界面提示先编译。
+pub fn install_apk(project: &Project, mode: &str) -> Option<PathBuf> {
+    if project.kind != ProjectKind::Android {
+        return None;
+    }
+    let module_dir = android_module_dir(project);
+    let dir = module_dir
+        .join("build")
+        .join("outputs")
+        .join("apk")
+        .join(mode);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_file()).unwrap_or(false))
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".apk"))
+        .filter(|name| !name.to_ascii_lowercase().contains("androidtest"))
+        .collect();
+    names.sort();
+    // 先认 `<模块>-<模式>.apk` 这个通用包（`app-debug.apk`）：拆分包
+    // （`app-arm64-v8a-debug.apk`）单独装进去是装不全的，只在没有通用包时才退而求其次。
+    let module_name = module_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let exact = format!("{module_name}-{}.apk", mode.to_ascii_lowercase());
+    let preferred = format!("-{}.apk", mode.to_ascii_lowercase());
+    let found = names
+        .iter()
+        .find(|name| name.to_ascii_lowercase() == exact)
+        .or_else(|| {
+            names
+                .iter()
+                .find(|name| name.to_ascii_lowercase().ends_with(&preferred))
+        })
+        .or_else(|| names.first())?;
+    Some(dir.join(found))
+}
+
 /// 某工程构建后会写出的目录。目录可能还没生成（没构建过），由界面按需提示。
 pub fn artifacts_for(project: &Project) -> Vec<Artifact> {
     let root = project.build_root.clone();
     match project.kind {
         ProjectKind::Android => {
-            // `:app` → `app`，`:feature:chat` → `feature/chat`，`:` → 构建根。
-            let base = match &project.module {
-                Some(module) => {
-                    let mut path = root.clone();
-                    for part in module
-                        .trim_start_matches(':')
-                        .split(':')
-                        .filter(|part| !part.is_empty())
-                    {
-                        path.push(part);
-                    }
-                    path
-                }
-                None => root.clone(),
-            };
-            let outputs = base.join("build").join("outputs").join("apk");
+            let outputs = android_module_dir(project)
+                .join("build")
+                .join("outputs")
+                .join("apk");
             vec![
                 Artifact {
                     label: "Debug 产物",
@@ -852,6 +1006,23 @@ pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Pa
         | TaskAction::GradleRelease
         | TaskAction::GradleInstallDebug
         | TaskAction::GradleInstallRelease => {
+            // 指定了安装设备就绕开 Gradle：AGP 的 install 任务会装到所有已连接设备，
+            // 没有选设备的入口；`adb -s <serial> install` 才是精确落到某一台。
+            if let (Some(mode), Some(serial)) = (action.install_mode(), project.install_device.as_deref()) {
+                if let Some(apk) = install_apk(project, mode) {
+                    return Invocation {
+                        program: "adb".to_string(),
+                        args: vec![
+                            "-s".to_string(),
+                            serial.to_string(),
+                            "install".to_string(),
+                            "-r".to_string(),
+                            "-t".to_string(),
+                            apk.display().to_string(),
+                        ],
+                    };
+                }
+            }
             let task = match action {
                 TaskAction::GradleClean => "clean",
                 TaskAction::GradleDebug => "assembleDebug",
@@ -1014,6 +1185,7 @@ mod tests {
                 && entry
                     .map(|value| value.to_lowercase().ends_with(".csproj"))
                     .unwrap_or(false),
+            install_device: None,
         }
     }
 
@@ -1127,6 +1299,87 @@ mod tests {
             invocation_with(&demo, TaskAction::DotnetBuildRelease, None).display(),
             "dotnet build -c Release"
         );
+    }
+
+    #[test]
+    fn adb_devices_parse_skips_noise_and_marks_state() {
+        // 真机输出的形状：表头 + 每行「序列号 状态 [model:…]」，前后可能混着 adb 自己的提示
+        let text = "* daemon not running; starting now at tcp:5037\n\
+                    * daemon started successfully\n\
+                    List of devices attached\n\
+                    R58M12ABCDE            device product:beyond1ltexx model:SM_G991B device:beyond1 transport_id:3\n\
+                    emulator-5554          offline\n\
+                    192.168.1.5:5555       unauthorized\n\
+                    \n\
+                    adb server version (41) doesn't match this client (40)\n";
+        let devices = parse_adb_devices(text);
+        let serials: Vec<&str> = devices.iter().map(|d| d.serial.as_str()).collect();
+        assert_eq!(
+            serials,
+            vec!["R58M12ABCDE", "emulator-5554", "192.168.1.5:5555"]
+        );
+        assert_eq!(devices[0].model, "SM G991B");
+        assert_eq!(devices[0].label(), "SM G991B（R58M12ABCDE）");
+        assert!(devices[0].ready());
+        // 没授权 / 离线的设备列出来但不算可用，界面拿它解释为什么少一台
+        assert!(!devices[1].ready());
+        assert_eq!(devices[1].state_label(), "离线");
+        assert_eq!(devices[2].state_label(), "未授权");
+        assert_eq!(devices[2].label(), "192.168.1.5:5555");
+        // 空输出与纯噪声都不算设备
+        assert!(parse_adb_devices("").is_empty());
+        assert!(parse_adb_devices("List of devices attached\n\n").is_empty());
+    }
+
+    /// 选了设备就走 `adb -s <serial> install`：Gradle 的 install 任务没有选设备的口子。
+    #[test]
+    fn install_to_a_chosen_device_goes_through_adb() {
+        let root = std::env::temp_dir().join(format!("td-install-apk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apk_dir = root
+            .join("app")
+            .join("build")
+            .join("outputs")
+            .join("apk")
+            .join("debug");
+        std::fs::create_dir_all(&apk_dir).expect("建产物目录");
+        std::fs::write(apk_dir.join("app-debug.apk"), b"x").expect("写 APK");
+        // 测试包与拆分包都不该被选中
+        std::fs::write(apk_dir.join("app-debug-androidTest.apk"), b"x").expect("写测试包");
+        std::fs::write(apk_dir.join("app-arm64-v8a-debug.apk"), b"x").expect("写拆分包");
+
+        let mut demo = project(ProjectKind::Android, None);
+        demo.path = root.clone();
+        demo.build_root = root.clone();
+        demo.module = Some(":app".to_string());
+        demo.install_device = Some("emulator-5554".to_string());
+        assert_eq!(
+            install_apk(&demo, "debug"),
+            Some(apk_dir.join("app-debug.apk"))
+        );
+        assert_eq!(
+            invocation_with(&demo, TaskAction::GradleInstallDebug, None).display(),
+            format!(
+                "adb -s emulator-5554 install -r -t {}",
+                apk_dir.join("app-debug.apk").display()
+            )
+        );
+        // 另一档的包还没编译：不被借去用，退回 Gradle 的原命令
+        assert!(install_apk(&demo, "release").is_none());
+        assert_eq!(
+            invocation_with(&demo, TaskAction::GradleInstallRelease, None).display(),
+            "cmd /c gradlew.bat :app:installRelease"
+        );
+
+        // 不指定设备时保持老行为：Gradle 自己装到所有已连接设备
+        demo.install_device = None;
+        assert_eq!(
+            invocation_with(&demo, TaskAction::GradleInstallDebug, None).display(),
+            "cmd /c gradlew.bat :app:installDebug"
+        );
+        // 非 Android 工程不去找 APK
+        assert!(install_apk(&project(ProjectKind::Flutter, None), "debug").is_none());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

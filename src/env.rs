@@ -567,6 +567,7 @@ mod tests {
             platforms: crate::model::FlutterPlatforms::default(),
             run_target: None,
             runnable: false,
+            install_device: None,
         }
     }
 

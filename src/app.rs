@@ -116,8 +116,8 @@ struct CustomDialog {
     arguments: String,
 }
 
-/// 一次 `flutter devices --machine` 查询：和任务一样是子进程 + 输出通道，
-/// 但不进队列、不占车道、不显示「运行中」，只更新设备缓存。
+/// 一次设备查询（`flutter devices --machine` / `adb devices -l`）：和任务一样是
+/// 子进程 + 输出通道，但不进队列、不占车道、不显示「运行中」，只更新设备缓存。
 struct DeviceProbe {
     pid: u32,
     started: Instant,
@@ -193,6 +193,12 @@ pub struct TaskDeck {
     run_in_terminal: bool,
     /// 已经自动查过的工程 id：切来切去不重复起 Flutter 进程。
     auto_queried: Option<String>,
+    /// 正在跑的 `adb devices -l` 查询（「安装」的设备列表）。
+    install_probe: Option<DeviceProbe>,
+    /// 上次查到的 Android 设备，只用于「安装」的选设备下拉。
+    install_devices: Vec<model::AdbDevice>,
+    /// 安装设备查询的一句话说明：查到几台、几台不可用，或者为什么没查到。
+    install_note: String,
     custom_commands: HashMap<String, Vec<CustomCommand>>,
     custom_dialog: CustomDialog,
     custom_open: bool,
@@ -357,6 +363,9 @@ impl TaskDeck {
             query_devices: saved.query_flutter_devices,
             run_in_terminal: saved.run_in_terminal,
             auto_queried: None,
+            install_probe: None,
+            install_devices: Vec::new(),
+            install_note: String::new(),
             custom_commands: saved.custom_commands,
             custom_dialog: CustomDialog::default(),
             custom_open: false,
@@ -374,6 +383,11 @@ impl TaskDeck {
             if let Some(id) = record.run_target.as_deref() {
                 built.parent.run_target = model::resolve_target(&built.parent, id);
             }
+            // 安装设备只存序列号，原样带回来：拔掉的设备下次插上还是它
+            built.parent.install_device = record
+                .install_device
+                .map(|serial| serial.trim().to_string())
+                .filter(|serial| !serial.is_empty());
             app.insert_built(built);
         }
         let project_ids: HashSet<String> = app.projects.iter().map(|p| p.id.clone()).collect();
@@ -468,6 +482,7 @@ impl TaskDeck {
         };
         // 重新识别会把目标重置成默认值：用户选过的（真机 serial 尤其）要接着用
         let keep_target = old.run_target.as_ref().map(|target| target.id.clone());
+        let keep_install = old.install_device.clone();
         let mut drop: Vec<usize> = vec![anchor];
         for (i, p) in self.projects.iter().enumerate() {
             if p.parent.as_deref() == Some(old.id.as_str()) && p.implicit {
@@ -487,6 +502,10 @@ impl TaskDeck {
         self.insert_built_at(anchor, built);
         if let (Some(id), Some(project)) = (keep_target, self.projects.get_mut(anchor)) {
             project.run_target = model::resolve_target(project, &id);
+        }
+        if let (Some(serial), Some(project)) = (keep_install, self.projects.get_mut(anchor)) {
+            // 安装设备只认序列号，和识别结果无关：设备拔着也留着，插上还是它
+            project.install_device = Some(serial);
         }
         self.selected = self
             .projects
@@ -593,6 +612,7 @@ impl TaskDeck {
                         None
                     },
                     run_target: p.run_target.as_ref().map(|target| target.id.clone()),
+                    install_device: p.install_device.clone(),
                 })
                 .collect(),
             left_width: self.left_width,
@@ -769,6 +789,16 @@ impl TaskDeck {
             self.status_line =
                 "先选运行目标：点「刷新设备」列出设备，或在上面的下拉里挑一个".to_string();
             return;
+        }
+        // 指定设备安装装的是现成产物：包还没编译就先说清楚，别起了进程再失败
+        if let Some(mode) = action.install_mode() {
+            if project.install_device.is_some() && model::install_apk(project, mode).is_none() {
+                let tier = if mode == "debug" { "Debug" } else { "Release" };
+                self.status_line = format!(
+                    "还没生成 {tier} 包：按设备安装只装现有产物，先点「编译 {tier}」，或把安装设备改回「自动（全部已连接设备）」"
+                );
+                return;
+            }
         }
         let candidate = Candidate::new(project.id.clone(), action)
             .needs_device(project.action_needs_device(action));
@@ -1299,6 +1329,7 @@ impl TaskDeck {
     fn poll(&mut self) {
         self.poll_incoming();
         self.poll_devices();
+        self.poll_install_devices();
 
         // 先把所有任务的管道收干、收进临时表，再统一入账：
         // 边遍历 `jobs` 边改 `logs` 会和借用检查打架，并行之后更绕不开。
@@ -1531,6 +1562,145 @@ impl TaskDeck {
         }
         self.auto_queried = Some(project.id.clone());
         self.begin_device_probe(index);
+    }
+
+    // ---------- Android 安装设备 ----------
+
+    /// 安装设备下拉：第一项是「自动（全部设备）」，其余是按 adb 查到的设备。
+    ///
+    /// 记住过、这次没查到的（拔了线的手机）也留在列表里并标「未连接」，
+    /// 否则下拉会显示成别的值，用户会以为自己选错了。
+    fn install_device_options(&self, project: &Project) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = vec![(
+            String::new(),
+            "自动（全部已连接设备）".to_string(),
+        )];
+        for device in &self.install_devices {
+            out.push((
+                device.serial.clone(),
+                format!("{} · {}", device.label(), device.state_label()),
+            ));
+        }
+        if let Some(serial) = &project.install_device {
+            if !out.iter().any(|(id, _)| id == serial) {
+                out.push((serial.clone(), format!("{serial}（未连接）")));
+            }
+        }
+        out
+    }
+
+    /// 换安装设备：只存序列号，命令在生成时按它拼 `adb -s <serial> install`。
+    fn set_install_device(&mut self, index: usize, serial: &str) {
+        let serial = serial.trim();
+        let project = &mut self.projects[index];
+        project.install_device = if serial.is_empty() {
+            None
+        } else {
+            Some(serial.to_string())
+        };
+        let label = match self
+            .install_devices
+            .iter()
+            .find(|device| device.serial == serial)
+        {
+            Some(device) => device.label(),
+            None if serial.is_empty() => "自动（全部已连接设备）".to_string(),
+            None => serial.to_string(),
+        };
+        self.status_line = if serial.is_empty() {
+            "安装设备改为自动：由 Gradle 装到所有已连接设备".to_string()
+        } else {
+            format!("安装设备改为 {label}")
+        };
+        self.persist();
+    }
+
+    /// 起一次 `adb devices -l`。和 Flutter 的设备查询一样不进队列、不占车道：
+    /// 不构建，只问一句连了哪些设备。
+    fn begin_install_probe(&mut self, index: usize) {
+        if self.install_probe.is_some() {
+            return;
+        }
+        let Some(project) = self.projects.get(index).cloned() else {
+            return;
+        };
+        if project.kind != ProjectKind::Android {
+            self.install_note = "只有 Android 工程需要查安装设备".to_string();
+            return;
+        }
+        match self
+            .env
+            .get(&project.id)
+            .and_then(|report| report.adb.clone())
+        {
+            Some(adb) => match runner::start(
+                &adb.display().to_string(),
+                &["devices".to_string(), "-l".to_string()],
+                &project.build_root,
+            ) {
+                Ok((pid, rx)) => {
+                    self.install_probe = Some(DeviceProbe {
+                        pid,
+                        started: Instant::now(),
+                        rx,
+                        lines: Vec::new(),
+                    });
+                    self.install_note = "正在查询 adb devices…".to_string();
+                }
+                Err(error) => self.install_note = format!("无法启动 adb：{error}"),
+            },
+            None => {
+                self.install_note =
+                    "未找到 adb，查不了设备；装好 Android SDK Platform-Tools 并配进 PATH".to_string()
+            }
+        }
+    }
+
+    /// 收 `adb devices -l` 的结果。超时或失败都只留一句话，不影响已选中的设备。
+    fn poll_install_devices(&mut self) {
+        let Some(mut probe) = self.install_probe.take() else {
+            return;
+        };
+        let mut exit = None;
+        for event in probe.rx.try_iter() {
+            match event {
+                RunEvent::Line(line) => probe.lines.push(line),
+                RunEvent::Exit(code) => exit = Some(code),
+            }
+        }
+        if exit.is_none() && probe.started.elapsed() > DEVICE_PROBE_TIMEOUT {
+            runner::stop(probe.pid);
+            self.install_note = format!(
+                "adb devices 超过 {}s 没结果，先放弃（adb 服务可能没起来），稍后再点刷新",
+                DEVICE_PROBE_TIMEOUT.as_secs()
+            );
+            return;
+        }
+        match exit {
+            None => self.install_probe = Some(probe),
+            Some(code) => {
+                let devices = model::parse_adb_devices(&probe.lines.join("\n"));
+                let ready = devices.iter().filter(|device| device.ready()).count();
+                let blocked = devices.len() - ready;
+                self.install_devices = devices;
+                if code != Some(0) {
+                    self.install_note = format!(
+                        "adb devices 退出码 {}：查不到设备时先看 USB 调试是否打开",
+                        code.map(|code| code.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    );
+                } else if ready == 0 && blocked == 0 {
+                    self.install_note =
+                        "没有已连接的设备：插上手机、打开 USB 调试后再点「刷新设备」".to_string();
+                } else if blocked == 0 {
+                    self.install_note = format!("{ready} 台设备可用，选中哪台就装到哪台");
+                } else {
+                    self.install_note = format!(
+                        "{ready} 台可用，另有 {blocked} 台未授权或离线（手机上点「允许 USB 调试」后刷新）"
+                    );
+                }
+            }
+        }
     }
 
     /// 工程短名：优先用启动时记下的，其次现查工程列表，最后退回路径末段。
@@ -2633,7 +2803,17 @@ impl TaskDeck {
                                 // 没定目标就不知道该往哪跑，按钮先置灰，理由写在 tooltip 里
                                 let missing_target = *action == model::TaskAction::FlutterRun
                                     && project.run_target.is_none();
+                                // 指定了设备就只装现成产物：包还没编译时先置灰，理由写进 tooltip
+                                let missing_apk = action
+                                    .install_mode()
+                                    .map(|mode| {
+                                        project.kind == ProjectKind::Android
+                                            && project.install_device.is_some()
+                                            && model::install_apk(&project, mode).is_none()
+                                    })
+                                    .unwrap_or(false);
                                 let ready = !missing_target
+                                    && !missing_apk
                                     && report
                                         .as_ref()
                                         .map(|report| report.ready(&project, *action))
@@ -2658,6 +2838,16 @@ impl TaskDeck {
                                 if missing_target {
                                     tooltip = "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
                                         .to_string();
+                                }
+                                if missing_apk {
+                                    let tier = if action.install_mode() == Some("debug") {
+                                        "Debug"
+                                    } else {
+                                        "Release"
+                                    };
+                                    tooltip = format!(
+                                        "还没生成 {tier} 包：按设备安装只装现有产物，先点「编译 {tier}」，或把安装设备改回「自动（全部已连接设备）」"
+                                    );
                                 }
                                 // 位置满了不是不能点，是点了排队——在按钮提示里说清楚
                                 if running_here {
@@ -2724,6 +2914,39 @@ impl TaskDeck {
                                 }
                             }
                         });
+
+                        // 「安装」这一组下面挂设备选择：选了哪台就 `adb -s` 装到哪台，
+                        // 留在「自动」时仍是 Gradle 自己的 install 任务（装到所有设备）。
+                        if group == "安装" && project.kind == ProjectKind::Android {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text("安装设备")
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground);
+                                let options = self.install_device_options(&project);
+                                let mut value = project.install_device.clone().unwrap_or_default();
+                                if ui.select(&mut value, &options).small().changed() {
+                                    self.set_install_device(index, &value);
+                                    project.install_device =
+                                        self.projects[index].install_device.clone();
+                                }
+                                if self.install_probe.is_some() {
+                                    ui.text("查询中…")
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground);
+                                } else if ui.button("刷新设备").small().outline().clicked() {
+                                    self.begin_install_probe(index);
+                                }
+                            });
+                            // 没有查询结果时也给一句：下拉里只有一个「自动」时，
+                            // 用户得知道点哪才能列出设备
+                            let note = if self.install_note.is_empty() {
+                                "「自动」由 Gradle 装到所有已连接设备；点「刷新设备」可指定一台"
+                                    .to_string()
+                            } else {
+                                self.install_note.clone()
+                            };
+                            ui.text(note).text_sm().text_color(theme.muted_foreground);
+                        }
                     }
 
                     ui.text("自定义命令").text_sm().text_color(theme.muted_foreground);
@@ -3923,6 +4146,8 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
         platforms,
         run_target,
         runnable: detect.runnable,
+        // 安装设备由配置回填（见 `TaskDeck::new` / `replace_tree`），识别本身不管它
+        install_device: None,
     };
     let children = detect
         .children
@@ -3949,6 +4174,7 @@ fn build_tree(path: PathBuf, name: String, module: Option<String>, pin: Option<P
                 platforms: child.platforms,
                 run_target,
                 runnable: child.runnable,
+                install_device: None,
             }
         })
         .collect();
@@ -4140,7 +4366,41 @@ mod tests {
             platforms: FlutterPlatforms::default(),
             run_target: None,
             runnable: false,
+            install_device: None,
         }
+    }
+
+    /// 下拉项：先「自动」，再 adb 查到的设备（带状态），最后是记住但没插上的那台。
+    #[test]
+    fn install_device_options_list_auto_then_devices_then_the_missing_one() {
+        let mut deck = demo_deck();
+        deck.install_devices = vec![
+            crate::model::AdbDevice {
+                serial: "emulator-5554".to_string(),
+                model: "Pixel 6".to_string(),
+                state: "device".to_string(),
+            },
+            crate::model::AdbDevice {
+                serial: "R58M12ABCDE".to_string(),
+                model: String::new(),
+                state: "unauthorized".to_string(),
+            },
+        ];
+        let mut project = demo_project("d:\\demo", ProjectKind::Android, None, 0);
+        project.install_device = Some("R58M12ABCDE".to_string());
+        let options = deck.install_device_options(&project);
+        let ids: Vec<&str> = options.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["", "emulator-5554", "R58M12ABCDE"]);
+        assert!(options[0].1.contains("自动"));
+        assert!(options[1].1.contains("已连接"));
+        assert!(options[2].1.contains("未授权"));
+
+        // 记住的设备这次没查到：补一项「未连接」，下拉不会显示成别的值
+        project.install_device = Some("192.168.1.5:5555".to_string());
+        let options = deck.install_device_options(&project);
+        let last = options.last().expect("至少有一项");
+        assert_eq!(last.0, "192.168.1.5:5555");
+        assert!(last.1.contains("未连接"));
     }
 
     /// 一个容器（两个子工程）+ 一个普通工程，按插入顺序摆好。
@@ -4800,6 +5060,7 @@ mod tests {
                 platforms: FlutterPlatforms::default(),
                 run_target: None,
                 runnable: false,
+                install_device: None,
             });
             ids.push(id);
         }

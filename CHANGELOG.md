@@ -6,6 +6,12 @@ TaskDeck 各版本的变化。格式参照 [Keep a Changelog](https://keepachang
 
 ## [未发布]
 
+## [0.7.0] — 2026-12-30
+
+### 新增
+
+- Android 工程的「安装 Debug / 安装 Release」旁增加「安装设备」下拉：按 `adb devices -l` 列出已连接设备（未授权 / 离线也列出并标注），选中哪台就把 Debug 与 Release 产物用 `adb -s <序列号> install` 装到哪台；选「自动」时仍由 Gradle 装到所有已连接设备。选中的序列号按工程写进配置，设备拔掉后仍保留。
+
 ### 变更
 
 - 发版时 Release 正文直接取 `CHANGELOG.md` 里对应版本的小节，workflow 里不再另写一份说明。

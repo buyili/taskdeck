@@ -33,6 +33,7 @@ TaskDeck 是 Rust + CPUI 实现的 Windows 桌面工具，用于 Android（Gradl
 | V1.5 | 2026-12-29 | 带「运行」动作的工程增加「重启」按钮：先停旧进程，退出收口后自动用同一条命令重跑 |
 | V1.6 | 2026-12-29 | C#/.NET 增加「运行」：可运行的 `.csproj` 走 `dotnet run --project`，同时获得「重启」；类库与 `.sln` 入口不给 |
 | V1.7 | 2026-12-29 | C# 拆成「运行 Debug」与「运行 Release」两枚并排，各自带独立的重启；重启只停自己那一档 |
+| V1.8 | 2026-12-30 | Android「安装」按钮旁增加安装设备选择：`adb devices -l` 列设备，选中哪台就 `adb -s` 装到哪台 |
 
 ## 2 产品概述
 
@@ -76,6 +77,7 @@ V1.0 不读取 tasks.json，原因有三：该文件允许注释、自定义变�
 | F-10 | 设置页 | 四个分类：环境（dotnet 位置与候选、工具链只读表、同时运行任务数）、集成（资源管理器右键菜单、配置与日志路径）、外观（主题三态）、关于（版本、安装方式、检查更新）；改动即时生效，结果就地提示 |
 | F-11 | 自定义命令 | 每个工程分别管理命令按钮；可配置按钮名、程序和参数，复用工程工作目录、任务调度与输出管道 |
 | F-12 | 任务历史 | 将每次已启动任务的输出保存为文本日志，记录命令、工程、退出结果与耗时；可查看最近 100 次并载入日志 |
+| F-13 | 安装设备 | Android 工程可在「安装」按钮旁选择目标设备（`adb devices -l` 发现），选中后 Debug 与 Release 都装到那一台；不选时仍由 Gradle 装到所有已连接设备 |
 
 ### 3.2 不包含
 
@@ -132,8 +134,18 @@ Cargo 工程的构建动作统一在工程根目录执行，不区分 bin / lib�
 | 清理 | gradlew clean | App、Library | 删除 build 目录 |
 | 编译 Debug | gradlew :模块:assembleDebug | App、Library | 产物位于模块 build/outputs 下 |
 | 编译 Release | gradlew :模块:assembleRelease | App、Library | 签名按工程自身配置 |
-| 安装 Debug | gradlew :模块:installDebug | 仅 App | 需连接设备 |
-| 安装 Release | gradlew :模块:installRelease | 仅 App | 需连接设备 |
+| 安装 Debug | gradlew :模块:installDebug | 仅 App | 需连接设备；选了安装设备时改走 `adb -s <序列号> install -r -t <APK>`（见 5.2.1） |
+| 安装 Release | gradlew :模块:installRelease | 仅 App | 同上 |
+
+#### 5.2.1 安装设备
+
+「安装」这一组下面挂一行「安装设备」下拉，决定这次装到哪台机器：
+
+- 默认「自动（全部已连接设备）」：命令仍是 `gradlew :模块:installDebug` / `installRelease`，与旧版一致，Gradle 自己装到所有已连接设备。
+- 「刷新设备」按需起一次 `adb devices -l`：可用设备是 adb 报 `device` 的那些（序列号 + 型号）；`unauthorized` / `offline` 的设备也列出来并标状态，用来说明为什么少了一台。查询和 Flutter 的设备查询一样不进任务队列、不占设备车道，最多等 15 秒，超时杀进程并保留原来的选择。
+- 选中某一台后命令换成 `adb -s <序列号> install -r -t <APK>`，只装那一台。AGP 的 install 任务没有选设备的入口（会装到所有已连接设备），所以有明确目标时绕开 Gradle 走 adb。
+- 装的是已经生成的产物：Debug 取 `模块/build/outputs/apk/debug`，Release 取 `.../release`；优先 `<模块>-<模式>.apk`（通用包），否则取目录里排序第一个 APK，`androidTest` 包不参与。包还没生成时两枚安装按钮置灰，提示先「编译 Debug / Release」，或把安装设备改回「自动」。
+- 选中的序列号按工程写进配置：重启程序、重新识别、设备暂时拔掉都留着，下拉里标「未连接」，插上后刷新即恢复。
 
 ### 5.3 Flutter 动作
 
@@ -250,7 +262,7 @@ Windows 批处理入口统一经 `cmd.exe /c` 启动。标准输出与标准错�
 
 超过上限、或该工程已有任务在跑时，点击不拒绝而是进入先进先出队列，任务行显示排队位次并可取消排队；任一任务收口后自动从队首补位（队首被车道或工程互斥挡住时，跳过它先跑后面的，不整队阻塞）。
 
-需要设备的动作（安装 Debug/Release、真机 `flutter run`）走同一条车道：同一时刻只跑一个，避免并发 install 抢同一个 adb、`flutter run` 的日志互相污染。`flutter run -d windows` / `-d chrome` 这类本机目标不占这条车道，只受工程互斥与并行上限约束。
+需要设备的动作（安装 Debug/Release、真机 `flutter run`）走同一条车道：同一时刻只跑一个，避免并发 install 抢同一个 adb、`flutter run` 的日志互相污染。按设备安装（`adb -s`）也在这条车道里，两台设备之间同样串行。`flutter run -d windows` / `-d chrome` 这类本机目标不占这条车道，只受工程互斥与并行上限约束。
 
 控制台按**工程**分栏：tab 是「全部」+ 每个出过输出的工程（按左栏顺序，同一工程跑多少次都是一个 tab）。点左栏工程、或在某工程上点动作按钮，控制台都自动切到该工程的输出；看着的工程被移除才回到「全部」，暂时没输出时停在该工程上并提示。
 
@@ -306,7 +318,7 @@ tab 上带执行状态：运行中显示已运行秒数、正在换进程显示�
 
 Windows 存放于 `%APPDATA%\TaskDeck\`：`config.json`（工程列表、窗口与分栏尺寸、最近选中工程、主题、dotnet 位置、同时运行的任务数、运行目标、运行方式、自定义命令）、`logs\history.json`（最近 100 次任务索引）与 `logs\task-<id>.log`（任务日志）。Debug 与 Release **共用这一份**，早期 Debug 写的 `config.debug.json` 只在主配置缺失时兜底读一次。exe 同目录或其上两级有 `.portable` 标记时，配置改放标记所在目录（`target\debug` 与 `target\release` 因此在工程根共用一份）。程序不在工程目录内写任何文件；运行窗口用的临时批处理与抄写日志写在 `%TEMP%\TaskDeck\runs\`，启动时清理。
 
-工程记录字段：id、path、displayName、type、module、modules、lastScanAt。移除工程只删除记录，不删除磁盘文件。
+工程记录字段：id、path、displayName、type、module、modules、lastScanAt、run_target（Flutter 运行目标）、install_device（Android 安装设备序列号）。移除工程只删除记录，不删除磁盘文件。
 
 ## 9 非功能需求
 
@@ -328,8 +340,9 @@ AC-11：Flutter 工程的「运行」按钮带目标（`运行 · windows`），
 AC-12：点「运行」开一个独立控制台窗口并前置，窗口里能按键（回车 / `r` / `q` 都进到子进程），同一份输出同时出现在输出面板；子进程退出后面板给出成功或失败与耗时；点「全部中止」后窗口连同 cmd、cargo、被测程序一起退出，面板记「已中止」；构建类动作不开窗口，仍在面板里跑。
 AC-13：只有带「运行」的工程出现「重启」，位置在「运行」右侧；实例在跑时点它，旧窗口 / 进程树在 4 秒内退干净，随后自动开新一轮并出现在输出面板，历史多出一条「已中止（重启）」与一条新一轮；点「中止任务」后不再自动重跑；编译类动作旁边没有这枚按钮。
 AC-14：`OutputType` 为 `Exe` / `WinExe` 或 Web SDK 的 `.csproj` 并排显示「运行 Debug」「运行 Release」与各自的「重启 Debug」「重启 Release」，命令分别为 `dotnet run --project <入口>` 与 `dotnet run -c Release --project <入口>`，点击后在独立终端窗口里跑起来、面板同步输出；Debug 在跑时点 Release 的重启不会停掉 Debug；类库与 `.sln` 入口不出现运行按钮但仍可清理 / 编译 / 发布。
+AC-15：Android 工程「安装 Debug / 安装 Release」旁有「安装设备」下拉，点「刷新设备」列出 `adb devices -l` 看到的设备（未授权 / 离线也列出并标注）；选中一台后安装命令为 `adb -s <序列号> install -r -t <现有 APK>`，只装那一台，Debug 与 Release 各自找自己那一档的包；选「自动」时仍是 `gradlew :模块:installDebug`；包还没生成时安装按钮置灰并说明先编译；选中的序列号写进配置，重启后仍是它，设备拔掉时标「未连接」。
 
 ## 11 后续规划
 
-V1.8：扩展 Node（package.json）工程类型。
+V1.9：扩展 Node（package.json）工程类型。
 远期：ADB 设备状态联动、只读查询流水线最近一次构建结果。

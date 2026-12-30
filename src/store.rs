@@ -28,6 +28,10 @@ pub struct SavedProject {
     /// 名字和类别按当前平台目录重新解析，平台没了就作废。
     #[serde(default)]
     pub run_target: Option<String>,
+    /// 「安装」的目标设备序列号（`adb -s <serial>`）。只存序列号：设备拔掉后
+    /// 仍留着，下次插上一眼还是它；空值表示不指定，交给 Gradle 装到所有设备。
+    #[serde(default)]
+    pub install_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,11 +177,13 @@ mod tests {
             module: None,
             pin_root: None,
             run_target: Some("windows".to_string()),
+            install_device: Some("emulator-5554".to_string()),
         });
         let text = serde_json::to_string(&saved).expect("序列化");
         let back: Saved = serde_json::from_str(&text).expect("反序列化");
         assert!(back.query_flutter_devices);
         assert_eq!(back.projects[0].run_target.as_deref(), Some("windows"));
+        assert_eq!(back.projects[0].install_device.as_deref(), Some("emulator-5554"));
     }
 
     #[test]
@@ -215,6 +221,8 @@ mod tests {
             serde_json::from_str(r#"{"projects":[{"path":"D:\\demo","name":"demo"}]}"#)
                 .expect("旧配置要能读");
         assert!(saved.projects[0].run_target.is_none());
+        // 旧配置里也没有安装设备，按「不指定」读，Gradle 照旧装到所有设备
+        assert!(saved.projects[0].install_device.is_none());
         assert!(!saved.query_flutter_devices);
     }
 
