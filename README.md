@@ -33,7 +33,8 @@ TaskDeck/
 │   ├── app.ico            16/24/32/48/64/128/256，exe 与安装包图标（Release）
 │   ├── icon-debug.png     同款图标换橙色底，Debug 窗口图标
 │   ├── app-debug.ico      多尺寸橙色版，Debug 构建的 exe 资源
-│   └── icons/             图标 64×64：android / flutter / dotnet / rust / unknown / folder-closed / folder-open
+│   └── icons/             图标 64×64 PNG：android / flutter / dotnet / rust / unknown / folder-closed / folder-open
+│                          同名 SVG 源（android-icon / csharp / flutter / rust / rust_dark）也在这一目录
 ├── docs/
 │   ├── spec.md            功能规格说明书
 │   ├── ui-wireframe.md    界面线框图
@@ -221,7 +222,7 @@ git push origin v0.7.0
 - 右键菜单：左栏工程行右键出菜单（打开目录 / 在 Winc 中打开 / 复制路径 / 修改显示名 / 重新识别 / 折叠展开 / 移除），Windows 资源管理器里可注册「用 TaskDeck 打开」（写 `HKCU\Software\Classes\*\shell`、`Directory\shell` 与 `Directory\Background\shell` 三处，右键文件、文件夹、文件夹空白处都能用；文件取它所在的工程目录，安装、更新、移除都在「设置」里，不用管理员）
 - 单实例：从资源管理器右键菜单点目录时，若已有窗口在跑就把路径交给它、自己退出，主窗口加进列表并拉到前台（Debug / Release 各占一个端口，两份能同时开）
 - 目录选择器：添加工程时点「浏览…」弹出的是自绘选择器（不再调 Windows 的「浏览文件夹」系统对话框）。顶部是搜索框——空着列当前目录的子目录；有词就在「当前目录 + 常用工作区」里递归按目录名找（最多 3 层、一次最多扫 800 个目录、收 200 条，跳过 `node_modules`/`target`/`build`/`dist`/`bin`/`obj`/`.git` 这些明显不是工程本体的目录），搜索词里带 `\` 时（如 `flutter\adb`）才连整条路径一起比，避免搜 `repo` 把 `D:\MyRepository` 底下几百个目录全捞出来；回车且只有一个结果时直接进入。下一行是「常用工作区」胶囊（最近选用过的目录在前、现有工程父目录在后，去重后最多 6 个，「固定当前」把当前目录钉到最前，右键胶囊移除），再往下面是可点的面包屑（第一段「此电脑」可直接点回盘符列表）、目录列表（单击选中、双击进入）与「选择此目录」。盘符根上再点「上一级」会退到「此电脑」，列出所有有卷的盘符（C:\、D:\…），所以 C 盘、U 盘里的目录一样能选；盘符根这一层不隐藏 `Windows`、`ProgramData`，只藏 `$Recycle.Bin`、`System Volume Information` 这类系统目录，而递归搜索时会把 `node_modules`/`target`/`build`/`dist`/`bin`/`obj`/`.git` 这些整棵跳过。选完回填路径、显示名留空时取目录名，并把该目录记进 `recent_dirs`
-- 类型图标：左栏每个工程名前面是类型图标，不再占位显示「Android」「C#」文字——Android 用绿色机器人头、Flutter 用蓝色双斜杠、C# 用紫色 `C#`、Rust 用砖橙色齿轮包 `R`、未识别目录用灰色问号；图标是 64×64 PNG（`assets/icons/`），`include_bytes!` 内嵌进 exe、启动时解码一次，详情区标题同样带图标并保留类型文字
+- 类型图标：左栏每个工程名前面是类型图标，不再占位显示「Android」「C#」文字——Android 用绿色机器人头、Flutter 用蓝青双斜杠、C# 用紫色六边形 `C#`、Rust 用黑色齿轮 `R`、未识别目录用灰色问号；分组行仍是琥珀色文件夹（开合两态）。四张品牌图标由同目录同名 SVG（`android-icon.svg` / `csharp.svg` / `flutter.svg` / `rust.svg`）转出：Chrome headless 按 256×256 透明画布渲染（ImageMagick 内置的 SVG 渲染会把 Rust 齿轮的镂空糊成一个黑饼，别用），再由 Lanczos 缩到 56×56、叠在 64×64 白色圆角底上（半径 14，与分组行文件夹同款，四周留 4px 白边）——白底是为了深色主题下黑色齿轮也看得清，`rust_dark.svg` 那张纯白版在这个方案下反而看不见，暂不使用。图标是 64×64 PNG，`include_bytes!` 内嵌进 exe、启动时解码一次，详情区标题同样带图标并保留类型文字
 - 工程识别：Flutter（pubspec.yaml 含 flutter 节点）优先，其次 Android（Gradle + settings 或 AndroidManifest），再是 C#/.NET（目录里有 `.csproj`，没有就退回 `.sln`），最后 Rust（目录里有 `Cargo.toml`），其余标记未知。Rust 排最后是为了让同时带 `.csproj` 的混合仓库（C# 壳 + Rust 原生库）仍按 C# 处理，老条目的按钮组不变。Rust 还会解析可执行目标：`[[bin]]`、`src/bin/*.rs`、`src/bin/<名字>/main.rs`、默认的 `src/main.rs`（名字取 `[package] name`）——只有一个就用它，多个取名字排序第一个并在详情区说明，一个都没有（纯库、虚拟工作区）时不出「运行」按钮。根目录特征文件不全时会**下探一层子目录**：像 `NotifyBridge\AndroidApp`、`NotifyBridge\WindowsReceiver` 这种「一个仓库里并排放 Android 与 C# 工程」的布局，直接把子目录当作构建根。子目录里**恰好一个**可识别工程时，父目录就是这个子工程的代理（图标与按钮组按子工程算，地址栏显示真实构建根）；**多个**时父目录不再强行挑一个，而是变成分组（见下条）
 - 树形结构：仓库根目录自身不是工程、子目录里又摆着多个候选工程时，父目录显示成可折叠的**分组行**——琥珀色文件夹图标、「N 个工程」，不显示状态点（它不是工程，没有环境可检测）。开合状态由文件夹图标本身表达：合着时是标准文件夹，展开时右上角有个翘起的盖子，不再单独画 ▸/▾ 箭头。点击分组行=折叠/展开（同时选中，详情区列出子工程入口）；子工程缩进挂在下面，各自是一行完整工程，可单独选中执行。分组行本身不写进配置，每次启动按目录重算；搜索命中子工程时保留父行并自动展开
 - 分组固定（`pin_root`）：按目录重算意味着识别规则一改，老条目就可能从「代理某个子工程」掉成「分组」，按钮组随之消失。所以添加/刷新时若判定为代理，会把这个子工程记进配置的 `pin_root`；之后即使规则变化或目录里多出别的工程，仍沿用它当构建根。`pin_root` 指向的子目录被删掉时自动作废、退回按目录重算

@@ -6,6 +6,10 @@ TaskDeck 各版本的变化。格式参照 [Keep a Changelog](https://keepachang
 
 ## [未发布]
 
+### 变更
+
+- 工程类型图标换成品牌 SVG 转出的白底版本：Android / Flutter / C# / Rust 四张 64×64 PNG（`assets/icons/`）改由同名 SVG 渲染——Chrome headless 出 256×256 透明画布，Lanczos 缩到 56×56 后叠在 64×64 白色圆角底上（半径 14，与分组行文件夹同款）。白底让 Rust 的黑色齿轮在深色主题下也看得清。源 SVG 一并入库。
+
 ## [0.7.0] — 2026-12-30
 
 ### 新增
