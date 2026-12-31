@@ -26,6 +26,7 @@ Android / Flutter / C#（.NET）/ Rust 工程的构建操作台。添加工程�
 TaskDeck/
 ├── Cargo.toml
 ├── CHANGELOG.md           各版本变更记录
+├── AGENTS.md              协作约定：构建/打包命令、新增工程类型的步骤
 ├── build.rs               把 app.ico 嵌进 exe 资源，并写版本信息
 ├── assets/
 │   ├── icon-source.png    图标源图（透明底，1536×1536）
