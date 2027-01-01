@@ -3149,13 +3149,13 @@ impl TaskDeck {
                         if ui.button("清空").small().clicked() {
                             self.clear_logs();
                         }
-                        if ui.button("复制").small().clicked() {
-                            let text = rows
-                                .iter()
-                                .map(|(_, text)| text.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ui.copy_text(text);
+                        if ui.button("复制全部").small().clicked() {
+                            if rows.is_empty() {
+                                self.status_line = "没有可复制的日志".to_string();
+                            } else {
+                                ui.copy_text(join_log_rows(&rows));
+                                self.status_line = format!("已复制 {} 行日志", rows.len());
+                            }
                         }
                     });
                 ui.separator();
@@ -3170,14 +3170,39 @@ impl TaskDeck {
                                 .text_sm()
                                 .text_color(theme.muted_foreground);
                         }
-                        for (tone, text) in &rows {
-                            let color = match tone {
-                                Tone::Normal => theme.foreground,
-                                Tone::Cmd => theme.accent,
-                                Tone::Warn => theme.warning,
-                                Tone::Err => theme.danger,
-                            };
-                            ui.text(text.clone()).text_sm().text_color(color);
+                        // 整段日志做成一个可选中的富文本：拖选可跨行，双击选词、
+                        // 三击全选，Ctrl+C 由 cpui 按选区复制；每行颜色靠 run 区分。
+                        // cpui 的富文本不会挂自带文本右键菜单，这里补一个「复制全部日志」。
+                        if !rows.is_empty() {
+                            let response = ui
+                                .rich_text::<()>(|t| {
+                                    for (index, (tone, text)) in rows.iter().enumerate() {
+                                        if index > 0 {
+                                            t.text("\n");
+                                        }
+                                        let color = match tone {
+                                            Tone::Normal => theme.foreground,
+                                            Tone::Cmd => theme.accent,
+                                            Tone::Warn => theme.warning,
+                                            Tone::Err => theme.danger,
+                                        };
+                                        t.text(text.clone()).text_color(color);
+                                    }
+                                })
+                                .text_sm()
+                                .selectable()
+                                .response();
+                            let copied = ui.context_menu(&response).children(|ui| {
+                                if ui.menu_item("复制全部日志").clicked() {
+                                    Some(())
+                                } else {
+                                    None
+                                }
+                            });
+                            if copied.flatten().is_some() {
+                                ui.copy_text(join_log_rows(&rows));
+                                self.status_line = format!("已复制 {} 行日志", rows.len());
+                            }
                         }
                     });
             });
@@ -4211,6 +4236,15 @@ fn log_line_text(line: &LogLine, labels: &HashMap<String, String>, spanning: boo
     }
 }
 
+/// 屏幕上的日志行原样拼成一段纯文本：行间一个换行，末尾不补。
+/// 「复制全部」按钮与单测共用这一份，保证复制出去的和屏幕上是同一个样子。
+fn join_log_rows(rows: &[(Tone, String)]) -> String {
+    rows.iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// 把一个任务的管道收干：行进 `lines`，返回退出码（还没退出就是 `None`）。
 ///
 /// 读到 `Exit` 不能立刻 break：Exit 是 `child.wait()` 那个线程发的，可能先于最后几行到达，
@@ -4905,6 +4939,20 @@ mod tests {
             project: None,
         };
         assert_eq!(log_line_text(&mine, &labels, true), "界面自己说的话");
+    }
+
+    #[test]
+    fn join_log_rows_keeps_lines_without_trailing_newline() {
+        let rows = vec![
+            (Tone::Cmd, "> gradlew assembleDebug".to_string()),
+            (Tone::Warn, "warning: deprecated api".to_string()),
+            (Tone::Err, "error: boom".to_string()),
+        ];
+        assert_eq!(
+            join_log_rows(&rows),
+            "> gradlew assembleDebug\nwarning: deprecated api\nerror: boom"
+        );
+        assert_eq!(join_log_rows(&[]), "");
     }
 
     #[test]
