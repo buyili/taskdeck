@@ -3249,6 +3249,10 @@ impl TaskDeck {
         let mut download: Option<update::Asset> = None;
         let mut open_page: Option<String> = None;
         let mut rerun: Option<PathBuf> = None;
+        let running = self.jobs.len();
+        let queued = self.queue.len();
+        let busy_notice = update_busy_notice(running, queued);
+        let busy = busy_notice.is_some();
 
         let _ = ui.dialog("update").title("检查更新").children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
@@ -3353,6 +3357,9 @@ impl TaskDeck {
                             };
                             ui.text(note).text_sm().text_color(theme.muted_foreground);
                         }
+                        if let Some(notice) = &busy_notice {
+                            ui.text(notice).text_sm().text_color(theme.warning);
+                        }
                     }
                 }
 
@@ -3371,7 +3378,7 @@ impl TaskDeck {
                                     install::Mode::Installed => "下载并安装",
                                     install::Mode::Portable => "下载并自动替换",
                                 };
-                                if ui.button(label).primary().clicked() {
+                                if ui.button(label).primary().disabled(busy).clicked() {
                                     download = Some(asset);
                                 }
                             }
@@ -4276,6 +4283,24 @@ fn join_log_rows(rows: &[(Tone, String)]) -> String {
         .join("\n")
 }
 
+/// 有任务在跑或排队时，更新弹窗里说明为什么下载按钮暂不可用。
+fn update_busy_notice(running: usize, queued: usize) -> Option<String> {
+    if running == 0 && queued == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if running > 0 {
+        parts.push(format!("运行 {running}"));
+    }
+    if queued > 0 {
+        parts.push(format!("排队 {queued}"));
+    }
+    Some(format!(
+        "有任务正在执行（{}），等任务结束或中止后才能更新。",
+        parts.join(" · ")
+    ))
+}
+
 /// 把一个任务的管道收干：行进 `lines`，返回退出码（还没退出就是 `None`）。
 ///
 /// 读到 `Exit` 不能立刻 break：Exit 是 `child.wait()` 那个线程发的，可能先于最后几行到达，
@@ -4984,6 +5009,19 @@ mod tests {
             "> gradlew assembleDebug\nwarning: deprecated api\nerror: boom"
         );
         assert_eq!(join_log_rows(&[]), "");
+    }
+
+    #[test]
+    fn update_busy_notice_explains_blocked_download() {
+        assert_eq!(update_busy_notice(0, 0), None);
+        assert_eq!(
+            update_busy_notice(1, 0).as_deref(),
+            Some("有任务正在执行（运行 1），等任务结束或中止后才能更新。")
+        );
+        assert_eq!(
+            update_busy_notice(2, 1).as_deref(),
+            Some("有任务正在执行（运行 2 · 排队 1），等任务结束或中止后才能更新。")
+        );
     }
 
     #[test]
