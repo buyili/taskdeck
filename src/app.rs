@@ -26,6 +26,8 @@ use crate::version;
 use crate::winc;
 
 const LOG_LIMIT: usize = 5000;
+/// 控制台「已复制 N 行日志」就地提示停留时长。
+const COPY_NOTICE_DURATION: Duration = Duration::from_secs(2);
 /// 单个任务至少保留的行数：总量按活跃任务数均分时的下限，
 /// 防止同时跑 4 个任务时每个只剩一千多行看不见上下文。
 const MIN_JOB_LOG: usize = 600;
@@ -157,6 +159,9 @@ pub struct TaskDeck {
     /// 常用工作区：最近选用过的目录，配置里带着走。
     recent_dirs: Vec<PathBuf>,
     status_line: String,
+    /// 控制台复制后的就地提示（文字，出现时间）。画在复制按钮旁边，
+    /// 不依赖工程详情那一栏，也不怕同一帧里状态行已经画完。
+    copy_notice: Option<(String, Instant)>,
     update: UpdateUi,
     update_rx: Option<Receiver<update::Event>>,
     update_open: bool,
@@ -342,6 +347,7 @@ impl TaskDeck {
             picker_open: false,
             recent_dirs: saved.recent_dirs.iter().map(PathBuf::from).collect(),
             status_line: String::new(),
+            copy_notice: None,
             update: UpdateUi::Idle,
             update_rx: None,
             update_open: false,
@@ -3041,6 +3047,13 @@ impl TaskDeck {
 
     fn console_panel(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        if self
+            .copy_notice
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= COPY_NOTICE_DURATION)
+        {
+            self.copy_notice = None;
+        }
         // 看着的工程被移除（不在列表里）才回到「全部」。只是暂时没输出就留着——
         // 刚点完编译、进程还没吐第一行时视角被拽走，比空着更难受。
         if let Some(project) = &self.log_filter {
@@ -3146,16 +3159,24 @@ impl TaskDeck {
                             }
                         }
                         ui.spacer();
+                        // 复制提示放在清空按钮左侧，跟着工具栏走，不依赖工程详情那一栏
+                        if let Some((notice, _)) = &self.copy_notice {
+                            ui.text(notice.clone()).text_sm().text_color(theme.accent);
+                        }
                         if ui.button("清空").small().clicked() {
                             self.clear_logs();
                         }
                         if ui.button("复制全部").small().clicked() {
-                            if rows.is_empty() {
-                                self.status_line = "没有可复制的日志".to_string();
+                            let text = if rows.is_empty() {
+                                "没有可复制的日志".to_string()
                             } else {
                                 ui.copy_text(join_log_rows(&rows));
-                                self.status_line = format!("已复制 {} 行日志", rows.len());
-                            }
+                                format!("已复制 {} 行日志", rows.len())
+                            };
+                            self.status_line = text.clone();
+                            self.copy_notice = Some((text, Instant::now()));
+                            // 提示在按钮左边，这一帧已经画过，催一帧让它出现
+                            ui.request_repaint_after(Duration::from_millis(16));
                         }
                     });
                 ui.separator();
@@ -3201,11 +3222,21 @@ impl TaskDeck {
                             });
                             if copied.flatten().is_some() {
                                 ui.copy_text(join_log_rows(&rows));
-                                self.status_line = format!("已复制 {} 行日志", rows.len());
+                                let text = format!("已复制 {} 行日志", rows.len());
+                                self.status_line = text.clone();
+                                self.copy_notice = Some((text, Instant::now()));
+                                // 工具栏的提示已经画过了，催一帧让它出现
+                                ui.request_repaint_after(Duration::from_millis(16));
                             }
                         }
                     });
             });
+        if let Some((_, at)) = &self.copy_notice {
+            let remaining = COPY_NOTICE_DURATION.saturating_sub(at.elapsed());
+            if !remaining.is_zero() {
+                ui.request_repaint_after(remaining);
+            }
+        }
     }
 
     fn update_dialog(&mut self, ui: &mut Ui<'_>) {
