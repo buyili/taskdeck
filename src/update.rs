@@ -338,7 +338,7 @@ fn explain_shell_error(code: isize) -> Option<String> {
     Some(text.to_string())
 }
 
-const CANCEL_TEXT: &str = "取消了管理员授权，安装没有开始；需要时再点一次「下载并安装」";
+const CANCEL_TEXT: &str = "取消了管理员授权，安装没有开始；需要时再点一次「退出并安装」";
 
 #[cfg(windows)]
 fn shell_execute_runas(path: &std::path::Path) -> Option<String> {

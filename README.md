@@ -117,7 +117,7 @@ Debug 那张是同一枚图标换了配色（`scripts/make-icon.ps1` 里的 `Get
 
 - 已是最新：显示远端版本号
 - 有新版本：显示版本、发布日期、Release 说明，可「打开下载页」或「下载并自动更新」
-- **安装版**（NSIS 装的，注册表 `HKLM\Software\TaskDeck\InstallDir` 与 exe 目录一致）：`curl.exe` 把 `*-setup.exe` 落到 `%TEMP%\TaskDeck-update\`，校验字节数后交互式拉起 NSIS 向导（不用 `/S`，让用户自己点）。安装包带 `requireAdministrator`，TaskDeck 本身是普通权限跑的，所以这一步走 `ShellExecuteW` + `runas` 交给系统弹 UAC——用户点「是」向导才起来，点「否」弹窗会说「取消了管理员授权」，可以再点一次，不会像以前那样直接报 `os error 740`。
+- **安装版**（NSIS 装的，注册表 `HKLM\Software\TaskDeck\InstallDir` 与 exe 目录一致）：`curl.exe` 把 `*-setup.exe` 落到 `%TEMP%\TaskDeck-update\`，校验字节数后停在「安装包已就绪」，不自动启动安装程序。点「退出并安装」（旁边有「打开所在文件夹」可手动装）才走 `ShellExecuteW` + `runas` 交系统弹 UAC 并拉起交互式 NSIS 向导（不用 `/S`，让用户自己点）；安装包带 `requireAdministrator`，TaskDeck 平时是普通权限跑的，直接 `Command::spawn()` 会报 `os error 740`。同意 UAC 后 TaskDeck 保存配置并退出进程，由安装向导接手覆盖安装，不再弹「TaskDeck 正在运行」也不靠强杀；取消 UAC 则留在就绪态、原因就地显示在弹窗里，可以再点一次。
 - **便携版**（绿色 zip 解压出来的，注册表对不上）：下 `*-x64.zip` → 系统自带 `tar.exe` 解压 → 写一个替换脚本 → 本进程退出，脚本等 PID 消失后用 `robocopy /MIR` 覆盖 exe 所在目录并重新拉起新版本
 
 便携版替换的几条硬性保证：
@@ -125,6 +125,7 @@ Debug 那张是同一枚图标换了配色（`scripts/make-icon.ps1` 里的 `Get
 | 事项 | 做法 |
 | --- | --- |
 | 不能覆盖运行中的 exe | 脚本轮询 PID，等本进程完全退出再动手 |
+| 安装前应用还在跑 | 点「退出并安装」后本进程先保存配置并退出；安装程序的 `StopRunningApp` 也先等约 3 秒看它是否自己退干净，等不到才弹警告或 `taskkill /F` |
 | 配置不能丢 | `robocopy /MIR /XF config.json config.debug.json`，配置文件排除在同步之外 |
 | 中文路径不乱码 | 脚本里不写任何具体路径，全部靠环境变量 `TD_SRC` / `TD_TARGET` / `TD_EXE` 传入 |
 | 没写权限时 | 提前探测目录可写性，失败就提示并打开包所在文件夹，不硬来 |

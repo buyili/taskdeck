@@ -120,10 +120,23 @@ LangString MSG_KEEP_CONFIG   ${LANG_ENGLISH}     "TaskDeck has been removed. You
 ;--------------------------------------------------------------
 ; 工具函数
 ;--------------------------------------------------------------
-; 程序在跑就关掉它（静默安装时不问）。NSIS 没有 Restart Manager 那套机制，只能自己来。
+; 程序在跑就关掉它（静默安装时不问）。
+; 更新流程里程序点完「退出并安装」会自己退出，所以先等最多约 3 秒让它优雅退干净，
+; 等不到才弹警告（交互式）或直接 taskkill（静默安装）。
 Function StopRunningApp
-  nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq ${EXENAME}" /NH | find /I "${EXENAME}"'
-  Pop $0 ; 退出码：0 = 找到
+  StrCpy $1 0
+  ${Do}
+    nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq ${EXENAME}" /NH | find /I "${EXENAME}"'
+    Pop $0 ; 退出码：0 = 还在跑
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} $1 >= 15
+      ${ExitDo}
+    ${EndIf}
+    Sleep 200
+    IntOp $1 $1 + 1
+  ${Loop}
   ${If} $0 == 0
     ${IfNot} ${Silent}
       MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(MSG_RUNNING)" IDOK +2

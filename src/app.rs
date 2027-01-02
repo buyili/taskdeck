@@ -47,10 +47,12 @@ enum UpdateUi {
     UpToDate(String),
     /// 正在下载安装包，附带进度文字。
     Downloading(String),
-    /// 安装包已就位。
+    /// 安装包已就位，等用户点「退出并安装」。
     Ready {
         path: PathBuf,
         version: String,
+        /// 上次点「退出并安装」没走通的原因（如取消 UAC），就地显示在弹窗里。
+        error: Option<String>,
     },
     Failed(String),
 }
@@ -167,7 +169,8 @@ pub struct TaskDeck {
     update_open: bool,
     /// 安装版还是便携版，启动时算一次（要查注册表，不能每帧查）。
     install_mode: install::Mode,
-    /// 便携版替换脚本已交接，下一帧退出进程让脚本接管。
+    /// 已交接给它人：便携版替换脚本已拉起，或安装版向导已启动，
+    /// 下一帧保存配置并退出进程。
     quitting: bool,
     /// 手动指定的 `dotnet.exe`；None 表示按 PATH 查找。
     dotnet_path: Option<PathBuf>,
@@ -1297,23 +1300,18 @@ impl TaskDeck {
                         }
                         continue;
                     }
-                    self.status_line = "安装包已下载，正在启动安装程序".to_string();
-                    match update::run_installer(&path) {
-                        Ok(()) => {
-                            let version_text = path
-                                .file_stem()
-                                .map(|stem| stem.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            self.update = UpdateUi::Ready {
-                                path,
-                                version: version_text,
-                            };
-                        }
-                        Err(error) => {
-                            self.status_line = error.clone();
-                            self.update = UpdateUi::Failed(error);
-                        }
-                    }
+                    // 安装版：只把包准备好，不自动拉起安装程序；
+                    // 等用户在就绪态点「退出并安装」再走 UAC 并退出本进程
+                    let version_text = path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.status_line = format!("{version_text} 已下载，点「退出并安装」完成更新");
+                    self.update = UpdateUi::Ready {
+                        path,
+                        version: version_text,
+                        error: None,
+                    };
                 }
                 update::Event::Downloaded(Err(error)) => {
                     self.update_rx = None;
@@ -3248,7 +3246,8 @@ impl TaskDeck {
         let mut retry = false;
         let mut download: Option<update::Asset> = None;
         let mut open_page: Option<String> = None;
-        let mut rerun: Option<PathBuf> = None;
+        let mut reveal: Option<PathBuf> = None;
+        let mut install: Option<(PathBuf, String)> = None;
         let running = self.jobs.len();
         let queued = self.queue.len();
         let busy_notice = update_busy_notice(running, queued);
@@ -3305,13 +3304,17 @@ impl TaskDeck {
                             .text_sm()
                             .text_color(theme.muted_foreground);
                     }
-                    UpdateUi::Ready { path, version } => {
-                        ui.text(format!("安装包已就位：{version}"));
+                    UpdateUi::Ready { path, version, error } => {
+                        ui.text(format!("{version} 安装包已就绪"));
                         ui.text(path.display().to_string())
                             .text_sm()
                             .text_color(theme.muted_foreground);
-                        ui.text("安装向导已启动；如果它提示 TaskDeck 正在运行，允许它关闭即可。")
-                            .text_sm();
+                        ui.text("点「退出并安装」后本程序会保存配置并退出，由安装向导覆盖安装。")
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                        if let Some(error) = error {
+                            ui.text(error.clone()).text_sm().text_color(theme.danger);
+                        }
                     }
                     UpdateUi::Available(release) => {
                         let date = if release.published.is_empty() {
@@ -3383,12 +3386,15 @@ impl TaskDeck {
                                 }
                             }
                         }
-                        UpdateUi::Ready { path, .. } => {
+                        UpdateUi::Ready { path, version, .. } => {
                             if ui.button("关闭").clicked() {
                                 close = true;
                             }
-                            if ui.button("再次运行安装程序").primary().clicked() {
-                                rerun = Some(path.clone());
+                            if ui.button("打开所在文件夹").clicked() {
+                                reveal = Some(path.clone());
+                            }
+                            if ui.button("退出并安装").primary().clicked() {
+                                install = Some((path.clone(), version.clone()));
                             }
                         }
                         UpdateUi::Failed(_) => {
@@ -3428,9 +3434,27 @@ impl TaskDeck {
         if let Some(asset) = download {
             self.begin_download(asset);
         }
-        if let Some(path) = rerun {
-            if let Err(error) = update::run_installer(&path) {
+        if let Some(path) = reveal {
+            if let Err(error) = update::reveal(&path) {
                 self.status_line = error;
+            }
+        }
+        if let Some((path, version)) = install {
+            // 走 runas 弹 UAC：同意后向导进程已起来，本进程随即保存配置并退出，
+            // 让安装程序能覆盖 exe；取消授权则留在就绪态，原因就地显示，可以再点一次。
+            match update::run_installer(&path) {
+                Ok(()) => {
+                    self.status_line = "安装程序已启动，TaskDeck 即将退出".to_string();
+                    self.quitting = true;
+                }
+                Err(error) => {
+                    self.status_line = error.clone();
+                    self.update = UpdateUi::Ready {
+                        path,
+                        version,
+                        error: Some(error),
+                    };
+                }
             }
         }
     }
@@ -4107,8 +4131,8 @@ impl App for TaskDeck {
 
         self.dialogs(ui);
 
-        // 便携版已经把手交给替换脚本：先把配置落盘，再让窗口退出，
-        // 脚本等到本 PID 消失就开始覆盖文件。
+        // 便携版已把手交给替换脚本，或安装版安装程序已启动：先把配置落盘，
+        // 再让窗口退出，好让脚本 / 安装程序接手覆盖文件。
         if self.quitting {
             self.persist();
             ui.quit();
