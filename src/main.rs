@@ -9,6 +9,7 @@ mod history;
 mod icons;
 mod install;
 mod instance;
+mod launch;
 mod model;
 mod picker;
 mod runner;

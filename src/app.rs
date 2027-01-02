@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use cpui::{Align, App, Appearance, FileDialog, FileDialogOutcome, IconName, Shortcut, Style, Ui};
@@ -14,6 +14,7 @@ use crate::history::{self, Entry as HistoryEntry, Outcome as HistoryOutcome};
 use crate::icons::KindIcons;
 use crate::install;
 use crate::instance;
+use crate::launch;
 use crate::model::{self, CustomCommand, Invocation, Project, ProjectKind, TaskAction};
 use crate::picker::{self, Picker};
 use crate::runner::{self, RunEvent};
@@ -129,6 +130,17 @@ struct DeviceProbe {
     lines: Vec<String>,
 }
 
+/// 「安装并打开」里安装成功后接着跑的那一步：后台线程跑 adb，这里收事件写日志。
+struct LaunchStep {
+    /// 这条启动属于哪个工程（日志归属与状态回写都按它认）。
+    project: String,
+    /// 触发它的动作文案（「安装 Debug 并打开」），收口时拼状态用。
+    action_label: String,
+    rx: Receiver<launch::Event>,
+    /// 该任务的历史日志文件；启动过程的输出也抄进去，回看历史才完整。
+    history_path: Option<PathBuf>,
+}
+
 pub struct TaskDeck {
     projects: Vec<Project>,
     selected: Option<usize>,
@@ -207,6 +219,8 @@ pub struct TaskDeck {
     install_devices: Vec<model::AdbDevice>,
     /// 安装设备查询的一句话说明：查到几台、几台不可用，或者为什么没查到。
     install_note: String,
+    /// 正在进行的「安装成功后打开应用」步骤；不同工程可以同时各跑一个。
+    launches: Vec<LaunchStep>,
     custom_commands: HashMap<String, Vec<CustomCommand>>,
     custom_dialog: CustomDialog,
     custom_open: bool,
@@ -375,6 +389,7 @@ impl TaskDeck {
             install_probe: None,
             install_devices: Vec::new(),
             install_note: String::new(),
+            launches: Vec::new(),
             custom_commands: saved.custom_commands,
             custom_dialog: CustomDialog::default(),
             custom_open: false,
@@ -1334,6 +1349,7 @@ impl TaskDeck {
         self.poll_incoming();
         self.poll_devices();
         self.poll_install_devices();
+        self.poll_launch();
 
         // 先把所有任务的管道收干、收进临时表，再统一入账：
         // 边遍历 `jobs` 边改 `logs` 会和借用检查打架，并行之后更绕不开。
@@ -1850,12 +1866,162 @@ impl TaskDeck {
             Outcome::Aborted => HistoryOutcome::Aborted,
         };
         self.record_history(&job, history_outcome, code, elapsed, &text);
+        // 「安装并打开」：只有安装真的成功了才接着拉起应用，失败/中止不打开
+        if outcome == Outcome::Ok && job.action.opens_after_install() {
+            self.begin_launch(&job);
+        }
         // 重启：旧进程已经收口，现在才把同一条运行动作重新压回队列
         if job.restart_after_exit {
             self.requeue_restart(&job);
         }
         // 空出一个位置，从队列里补下一个
         self.dispatch();
+    }
+
+    /// 「安装并打开」的第二步：安装任务收口且成功后，备好包名与目标设备，起后台线程打开应用。
+    ///
+    /// 任何一步拿不到东西都只在控制台说明原因，不回滚安装结果——安装本身已经成功了。
+    fn begin_launch(&mut self, job: &Job) {
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.id == job.project)
+            .cloned()
+        else {
+            self.push_job_log(
+                &job.project,
+                Tone::Warn,
+                "工程已移除，跳过打开应用".to_string(),
+            );
+            return;
+        };
+        let Some(report) = self.env.get(&project.id) else {
+            self.push_job_log(
+                &job.project,
+                Tone::Err,
+                "已安装，但没有环境信息，没法打开应用".to_string(),
+            );
+            return;
+        };
+        let Some(adb) = report.adb.clone() else {
+            self.push_job_log(
+                &job.project,
+                Tone::Err,
+                "已安装，但未找到 adb，没法打开应用".to_string(),
+            );
+            return;
+        };
+        let mode = job.action.install_mode().unwrap_or("debug");
+        let package = match launch::application_id(&project, mode, report.android_sdk.as_deref()) {
+            Ok(package) => package,
+            Err(error) => {
+                let text = format!("已安装，但没法打开应用：{error}");
+                self.push_job_log(&job.project, Tone::Err, text.clone());
+                self.status_line = format!("{}：{error}", job.action_label);
+                return;
+            }
+        };
+        // 选了安装设备就只开那一台；自动模式交给后台线程查 `adb devices -l` 全部打开
+        let serials = project.install_device.clone().map(|serial| vec![serial]);
+        let rx = launch::spawn(launch::Request {
+            adb,
+            cwd: project.build_root.clone(),
+            package: package.clone(),
+            serials,
+        });
+        self.push_job_log(
+            &job.project,
+            Tone::Normal,
+            format!("安装成功，正在打开 {package}…"),
+        );
+        self.status_line = format!("{}：正在打开 {package}", job.action_label);
+        self.launches.push(LaunchStep {
+            project: job.project.clone(),
+            action_label: job.action_label.clone(),
+            rx,
+            history_path: if job.history_failed {
+                None
+            } else {
+                Some(job.history_path.clone())
+            },
+        });
+    }
+
+    /// 收「安装成功后打开应用」的后台事件：逐行写控制台与任务日志，收口时更新状态。
+    fn poll_launch(&mut self) {
+        let steps = std::mem::take(&mut self.launches);
+        for step in steps {
+            let mut lines: Vec<(Tone, String)> = Vec::new();
+            let mut done: Option<(usize, usize)> = None;
+            let mut finished = false;
+            loop {
+                match step.rx.try_recv() {
+                    Ok(launch::Event::Line { ok, text }) => {
+                        let tone = if ok { Tone::Normal } else { Tone::Err };
+                        lines.push((tone, text));
+                    }
+                    Ok(launch::Event::Done { opened, total }) => {
+                        done = Some((opened, total));
+                        finished = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            let (summary, outcome) = if finished {
+                let (text, tone, outcome) = match done {
+                    Some((opened, total)) if opened > 0 => (
+                        format!("{}：已打开（{opened}/{total} 台设备）", step.action_label),
+                        Tone::Normal,
+                        Outcome::Ok,
+                    ),
+                    Some((_, total)) => (
+                        format!(
+                            "{}：安装成功，但应用没能打开（0/{total} 台设备）",
+                            step.action_label
+                        ),
+                        Tone::Err,
+                        Outcome::Failed,
+                    ),
+                    None => (
+                        format!("{}：打开应用没有返回结果", step.action_label),
+                        Tone::Err,
+                        Outcome::Failed,
+                    ),
+                };
+                lines.push((tone, text.clone()));
+                (Some(text), Some(outcome))
+            } else {
+                (None, None)
+            };
+            for (tone, text) in &lines {
+                self.push_job_log(&step.project, *tone, text.clone());
+            }
+            if let Some(path) = &step.history_path {
+                let raw: Vec<String> = lines.iter().map(|(_, text)| text.clone()).collect();
+                if !raw.is_empty() {
+                    if let Err(error) = history::append_lines(path, &raw) {
+                        self.push_job_log(
+                            &step.project,
+                            Tone::Err,
+                            format!("任务日志写入失败，打开应用的过程不会保留：{error}"),
+                        );
+                    }
+                }
+            }
+            if let Some(text) = summary {
+                self.status_line = text;
+            }
+            if let Some(outcome) = outcome {
+                self.outcome.insert(step.project.clone(), outcome);
+            }
+            if !finished {
+                self.launches.push(step);
+            }
+        }
     }
 
     fn record_history(
@@ -2842,6 +3008,10 @@ impl TaskDeck {
                                 if missing_target {
                                     tooltip = "先选运行目标：这个工程在本机只能跑在设备上，点「刷新设备」列出设备，或手动挑一个"
                                         .to_string();
+                                }
+                                // 「并打开」：安装命令与普通安装一样，只是装完自动拉起应用
+                                if action.opens_after_install() {
+                                    tooltip.push_str("；安装成功后自动启动应用");
                                 }
                                 if missing_apk {
                                     let tier = if action.install_mode() == Some("debug") {
@@ -4766,6 +4936,128 @@ mod tests {
         assert_eq!(deck.outcome.get("d:\\repo\\easyhome"), Some(&Outcome::Ok));
         assert!(deck.logs.iter().any(|line| line.text.contains("Compiling")));
         assert!(deck.logs.iter().any(|line| line.text.contains("完成")));
+    }
+
+    /// 「安装 Debug 并打开」只有安装成功后才接启动步骤；普通安装成功不接。
+    #[test]
+    fn only_install_and_open_actions_continue_into_launch() {
+        let mut deck = demo_deck();
+        let project = "d:\\repo\\easyhome";
+
+        // 普通「安装 Debug」成功：不进入启动步骤
+        let (tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on(project, TaskAction::GradleInstallDebug, rx));
+        tx.send(RunEvent::Exit(Some(0))).ok();
+        deck.poll();
+        assert!(deck.launches.is_empty(), "普通安装不拉起应用");
+        assert!(deck.logs.iter().all(|line| !line.text.contains("打开")));
+
+        // 「安装 Debug 并打开」成功：接启动步骤；这个假工程没有环境信息，
+        // 如实说明打不开的原因，安装结果仍是成功、也不起任何进程
+        let (tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on(project, TaskAction::GradleInstallDebugAndOpen, rx));
+        tx.send(RunEvent::Exit(Some(0))).ok();
+        deck.poll();
+        assert!(deck.launches.is_empty(), "没有 adb 环境就不该起后台线程");
+        assert!(
+            deck.logs.iter().any(|line| line.text.contains("没法打开应用")),
+            "打不开的原因要写进控制台"
+        );
+        assert_eq!(
+            deck.outcome.get(project),
+            Some(&Outcome::Ok),
+            "打开失败不能把安装结果改掉"
+        );
+
+        // 安装失败：不进入启动步骤
+        let (tx, rx) = std::sync::mpsc::channel();
+        deck.jobs
+            .push(job_on(project, TaskAction::GradleInstallDebugAndOpen, rx));
+        tx.send(RunEvent::Exit(Some(1))).ok();
+        deck.poll();
+        assert!(deck.launches.is_empty(), "安装失败不打开应用");
+        assert_eq!(deck.outcome.get(project), Some(&Outcome::Failed));
+    }
+
+    /// 打开应用的异步事件：逐行写控制台，收口后按成功台数更新状态与工程结果。
+    #[test]
+    fn launch_events_are_logged_and_update_outcome() {
+        let mut deck = demo_deck();
+        let project = "d:\\repo\\easyhome";
+        let (tx, rx) = std::sync::mpsc::channel();
+        deck.launches.push(LaunchStep {
+            project: project.to_string(),
+            action_label: "安装 Debug 并打开".to_string(),
+            rx,
+            history_path: None,
+        });
+        tx.send(launch::Event::Line {
+            ok: true,
+            text: "已打开 com.demo/.MainActivity（设备 emulator-5554）".to_string(),
+        })
+        .ok();
+        deck.poll_launch();
+        assert_eq!(deck.launches.len(), 1, "还没收到 Done 要继续等");
+        assert!(deck
+            .logs
+            .iter()
+            .any(|line| line.text.contains("已打开 com.demo/.MainActivity")));
+
+        tx.send(launch::Event::Done {
+            opened: 1,
+            total: 1,
+        })
+        .ok();
+        deck.poll_launch();
+        assert!(deck.launches.is_empty(), "收口后清掉启动步骤");
+        assert_eq!(deck.outcome.get(project), Some(&Outcome::Ok));
+        assert!(
+            deck.status_line.contains("已打开（1/1 台设备）"),
+            "{}",
+            deck.status_line
+        );
+        assert!(deck
+            .logs
+            .iter()
+            .any(|line| line.text.contains("安装 Debug 并打开：已打开（1/1 台设备）")));
+    }
+
+    /// 一台都没打开：工程结果改标失败，状态栏说明原因。
+    #[test]
+    fn a_failed_launch_marks_the_project_failed() {
+        let mut deck = demo_deck();
+        let project = "d:\\repo\\easyhome";
+        let (tx, rx) = std::sync::mpsc::channel();
+        deck.launches.push(LaunchStep {
+            project: project.to_string(),
+            action_label: "安装 Release 并打开".to_string(),
+            rx,
+            history_path: None,
+        });
+        tx.send(launch::Event::Line {
+            ok: false,
+            text: "设备 emulator-5554：没找到启动入口".to_string(),
+        })
+        .ok();
+        tx.send(launch::Event::Done {
+            opened: 0,
+            total: 1,
+        })
+        .ok();
+        deck.poll_launch();
+        assert!(deck.launches.is_empty());
+        assert_eq!(deck.outcome.get(project), Some(&Outcome::Failed));
+        assert!(
+            deck.status_line.contains("应用没能打开"),
+            "{}",
+            deck.status_line
+        );
+        assert!(deck
+            .logs
+            .iter()
+            .any(|line| line.text.contains("设备 emulator-5554：没找到启动入口")));
     }
 
     #[test]

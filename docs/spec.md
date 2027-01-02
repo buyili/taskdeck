@@ -136,6 +136,8 @@ Cargo 工程的构建动作统一在工程根目录执行，不区分 bin / lib�
 | 编译 Release | gradlew :模块:assembleRelease | App、Library | 签名按工程自身配置 |
 | 安装 Debug | gradlew :模块:installDebug | 仅 App | 需连接设备；选了安装设备时改走 `adb -s <序列号> install -r -t <APK>`（见 5.2.1） |
 | 安装 Release | gradlew :模块:installRelease | 仅 App | 同上 |
+| 安装 Debug 并打开 | 同「安装 Debug」 | 仅 App | 安装成功后自动启动应用（见 5.2.2） |
+| 安装 Release 并打开 | 同「安装 Release」 | 仅 App | 同上 |
 
 #### 5.2.1 安装设备
 
@@ -146,6 +148,16 @@ Cargo 工程的构建动作统一在工程根目录执行，不区分 bin / lib�
 - 选中某一台后命令换成 `adb -s <序列号> install -r -t <APK>`，只装那一台。AGP 的 install 任务没有选设备的入口（会装到所有已连接设备），所以有明确目标时绕开 Gradle 走 adb。
 - 装的是已经生成的产物：Debug 取 `模块/build/outputs/apk/debug`，Release 取 `.../release`；优先 `<模块>-<模式>.apk`（通用包），否则取目录里排序第一个 APK，`androidTest` 包不参与。包还没生成时两枚安装按钮置灰，提示先「编译 Debug / Release」，或把安装设备改回「自动」。
 - 选中的序列号按工程写进配置：重启程序、重新识别、设备暂时拔掉都留着，下拉里标「未连接」，插上后刷新即恢复。
+
+#### 5.2.2 安装并打开
+
+「安装 Debug 并打开 / 安装 Release 并打开」的安装部分与对应安装动作完全一致（命令、设备选择、缺 APK 禁用都一样），只在安装任务**成功（退出码 0、未被中止）后**追加一步「打开应用」；安装失败或被中止不打开。
+
+- 包名：优先读 `<模块>/build/outputs/apk/<模式>/output-metadata.json` 的 `applicationId`（AGP 4.1+ 标准产物，已含 `applicationIdSuffix` 与 flavor 后缀）；文件缺失或没有该字段时，用 Android SDK `build-tools` 里版本号最高的 `aapt2 dump packagename <APK>`，再没有就 `aapt dump badging` 解析 `package: name='…'`。都拿不到时只报「已安装，但没法打开应用：…」，安装结果仍算成功。
+- 设备：选了安装设备就只打开那一台；自动模式现场查 `adb devices -l`，对全部 `state = device` 的在线设备逐个打开。
+- 启动：`adb -s <序列号> shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER <包名>` 取 `包名/.Activity`，再 `adb -s <序列号> shell am start -W -n <组件>`；输出含 `Status: ok`（或应用已在前台的 `delivered to currently running top-most instance`）且退出码为 0 才算成功，其余情况把 am / pm 的原始输出附在错误后面。
+- 过程与结果按行写进该工程的控制台和该任务的历史日志；全部设备都失败时工程结果标为失败，否则保持成功。启动步骤不占调度车道，排队任务照常派发。
+- 边界：`cmd package` 需要 Android 7.0+；解析不到启动入口直接报错，不做 `monkey` 回退。
 
 ### 5.3 Flutter 动作
 
@@ -262,7 +274,7 @@ Windows 批处理入口统一经 `cmd.exe /c` 启动。标准输出与标准错�
 
 超过上限、或该工程已有任务在跑时，点击不拒绝而是进入先进先出队列，任务行显示排队位次并可取消排队；任一任务收口后自动从队首补位（队首被车道或工程互斥挡住时，跳过它先跑后面的，不整队阻塞）。
 
-需要设备的动作（安装 Debug/Release、真机 `flutter run`）走同一条车道：同一时刻只跑一个，避免并发 install 抢同一个 adb、`flutter run` 的日志互相污染。按设备安装（`adb -s`）也在这条车道里，两台设备之间同样串行。`flutter run -d windows` / `-d chrome` 这类本机目标不占这条车道，只受工程互斥与并行上限约束。
+需要设备的动作（安装 Debug/Release、安装并打开、真机 `flutter run`）走同一条车道：同一时刻只跑一个，避免并发 install 抢同一个 adb、`flutter run` 的日志互相污染。按设备安装（`adb -s`）也在这条车道里，两台设备之间同样串行。`flutter run -d windows` / `-d chrome` 这类本机目标不占这条车道，只受工程互斥与并行上限约束。
 
 控制台按**工程**分栏：tab 是「全部」+ 每个出过输出的工程（按左栏顺序，同一工程跑多少次都是一个 tab）。点左栏工程、或在某工程上点动作按钮，控制台都自动切到该工程的输出；看着的工程被移除才回到「全部」，暂时没输出时停在该工程上并提示。
 

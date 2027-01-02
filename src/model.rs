@@ -457,6 +457,8 @@ pub enum TaskAction {
     GradleRelease,
     GradleInstallDebug,
     GradleInstallRelease,
+    GradleInstallDebugAndOpen,
+    GradleInstallReleaseAndOpen,
     FlutterPubGet,
     FlutterClean,
     FlutterRun,
@@ -485,6 +487,8 @@ impl TaskAction {
             TaskAction::GradleRelease => "编译 Release",
             TaskAction::GradleInstallDebug => "安装 Debug",
             TaskAction::GradleInstallRelease => "安装 Release",
+            TaskAction::GradleInstallDebugAndOpen => "安装 Debug 并打开",
+            TaskAction::GradleInstallReleaseAndOpen => "安装 Release 并打开",
             TaskAction::FlutterPubGet => "获取依赖",
             TaskAction::FlutterClean => "清理",
             TaskAction::FlutterRun => "运行",
@@ -523,7 +527,10 @@ impl TaskAction {
             | TaskAction::FlutterAab
             | TaskAction::FlutterWeb
             | TaskAction::FlutterWindows => "构建",
-            TaskAction::GradleInstallDebug | TaskAction::GradleInstallRelease => "安装",
+            TaskAction::GradleInstallDebug
+            | TaskAction::GradleInstallRelease
+            | TaskAction::GradleInstallDebugAndOpen
+            | TaskAction::GradleInstallReleaseAndOpen => "安装",
             TaskAction::FlutterRun | TaskAction::CargoRun => "运行",
             TaskAction::DotnetRun | TaskAction::DotnetRunRelease => "运行",
             TaskAction::DotnetPublish => "发布",
@@ -536,17 +543,30 @@ impl TaskAction {
             self,
             TaskAction::GradleInstallDebug
                 | TaskAction::GradleInstallRelease
+                | TaskAction::GradleInstallDebugAndOpen
+                | TaskAction::GradleInstallReleaseAndOpen
                 | TaskAction::FlutterRun
         )
     }
 
     /// 安装类动作装的是哪一档产物：对应 `build/outputs/apk/<模式>` 那个目录。
+    /// 「并打开」两枚与普通安装同一档，缺 APK 禁用、按设备安装的逻辑都按它走。
     pub fn install_mode(self) -> Option<&'static str> {
         match self {
-            TaskAction::GradleInstallDebug => Some("debug"),
-            TaskAction::GradleInstallRelease => Some("release"),
+            TaskAction::GradleInstallDebug | TaskAction::GradleInstallDebugAndOpen => Some("debug"),
+            TaskAction::GradleInstallRelease | TaskAction::GradleInstallReleaseAndOpen => {
+                Some("release")
+            }
             _ => None,
         }
+    }
+
+    /// 安装成功后要不要接着把应用拉起来（「安装并打开」两枚按钮）。
+    pub fn opens_after_install(self) -> bool {
+        matches!(
+            self,
+            TaskAction::GradleInstallDebugAndOpen | TaskAction::GradleInstallReleaseAndOpen
+        )
     }
 
     /// 会常驻、要按键交互的动作：放独立控制台窗口里跑（`flutter run` 按 r 热重载、q 退出）。
@@ -640,7 +660,9 @@ const ANDROID_ACTIONS: &[TaskAction] = &[
     TaskAction::GradleDebug,
     TaskAction::GradleRelease,
     TaskAction::GradleInstallDebug,
+    TaskAction::GradleInstallDebugAndOpen,
     TaskAction::GradleInstallRelease,
+    TaskAction::GradleInstallReleaseAndOpen,
 ];
 
 const FLUTTER_COMMON: &[TaskAction] = &[TaskAction::FlutterPubGet, TaskAction::FlutterClean];
@@ -1005,7 +1027,9 @@ pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Pa
         | TaskAction::GradleDebug
         | TaskAction::GradleRelease
         | TaskAction::GradleInstallDebug
-        | TaskAction::GradleInstallRelease => {
+        | TaskAction::GradleInstallRelease
+        | TaskAction::GradleInstallDebugAndOpen
+        | TaskAction::GradleInstallReleaseAndOpen => {
             // 指定了安装设备就绕开 Gradle：AGP 的 install 任务会装到所有已连接设备，
             // 没有选设备的入口；`adb -s <serial> install` 才是精确落到某一台。
             if let (Some(mode), Some(serial)) = (action.install_mode(), project.install_device.as_deref()) {
@@ -1027,7 +1051,9 @@ pub fn invocation_with(project: &Project, action: TaskAction, dotnet: Option<&Pa
                 TaskAction::GradleClean => "clean",
                 TaskAction::GradleDebug => "assembleDebug",
                 TaskAction::GradleRelease => "assembleRelease",
-                TaskAction::GradleInstallDebug => "installDebug",
+                TaskAction::GradleInstallDebug | TaskAction::GradleInstallDebugAndOpen => {
+                    "installDebug"
+                }
                 _ => "installRelease",
             };
             let full = match &project.module {
@@ -1379,6 +1405,109 @@ mod tests {
         );
         // 非 Android 工程不去找 APK
         assert!(install_apk(&project(ProjectKind::Flutter, None), "debug").is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 「安装 Debug 并打开 / 安装 Release 并打开」：安装命令与对应安装动作完全一致，
+    /// 只有这两枚在安装成功后接着拉起应用；Library 模块照样没有这组按钮。
+    #[test]
+    fn install_and_open_reuses_install_command_and_marks_open_after_install() {
+        let root = std::env::temp_dir().join(format!("td-install-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apk_root = root.join("app").join("build").join("outputs").join("apk");
+        std::fs::create_dir_all(apk_root.join("debug")).expect("建 debug 产物目录");
+        std::fs::create_dir_all(apk_root.join("release")).expect("建 release 产物目录");
+        let debug_apk = apk_root.join("debug").join("app-debug.apk");
+        let release_apk = apk_root.join("release").join("app-release.apk");
+        std::fs::write(&debug_apk, b"x").expect("写 debug APK");
+        std::fs::write(&release_apk, b"x").expect("写 release APK");
+
+        let mut demo = project(ProjectKind::Android, None);
+        demo.path = root.clone();
+        demo.build_root = root.clone();
+        demo.module = Some(":app".to_string());
+        demo.modules = vec![Module {
+            name: ":app".to_string(),
+            installable: true,
+        }];
+
+        // 自动模式：和普通安装一样交给 Gradle
+        assert_eq!(
+            invocation_with(&demo, TaskAction::GradleInstallDebugAndOpen, None).display(),
+            "cmd /c gradlew.bat :app:installDebug"
+        );
+        assert_eq!(
+            invocation_with(&demo, TaskAction::GradleInstallReleaseAndOpen, None).display(),
+            "cmd /c gradlew.bat :app:installRelease"
+        );
+
+        // 选定设备：两档各装各的现成 APK
+        demo.install_device = Some("emulator-5554".to_string());
+        assert_eq!(
+            invocation_with(&demo, TaskAction::GradleInstallDebugAndOpen, None).display(),
+            format!(
+                "adb -s emulator-5554 install -r -t {}",
+                debug_apk.display()
+            )
+        );
+        assert_eq!(
+            invocation_with(&demo, TaskAction::GradleInstallReleaseAndOpen, None).display(),
+            format!(
+                "adb -s emulator-5554 install -r -t {}",
+                release_apk.display()
+            )
+        );
+
+        // 只有「并打开」两枚在安装成功后接着拉起应用，普通安装不拉；都不算常驻运行类
+        assert!(TaskAction::GradleInstallDebugAndOpen.opens_after_install());
+        assert!(TaskAction::GradleInstallReleaseAndOpen.opens_after_install());
+        assert!(!TaskAction::GradleInstallDebug.opens_after_install());
+        assert!(!TaskAction::GradleInstallRelease.opens_after_install());
+        for action in [
+            TaskAction::GradleInstallDebugAndOpen,
+            TaskAction::GradleInstallReleaseAndOpen,
+        ] {
+            assert_eq!(action.group(), "安装");
+            assert!(action.needs_device());
+            assert!(!action.is_run(), "{} 不该有重启", action.label());
+            assert!(!action.wants_terminal());
+        }
+        assert_eq!(
+            TaskAction::GradleInstallDebugAndOpen.install_mode(),
+            Some("debug")
+        );
+        assert_eq!(
+            TaskAction::GradleInstallReleaseAndOpen.install_mode(),
+            Some("release")
+        );
+
+        // 按钮顺序：每枚普通安装后面跟它的「并打开」
+        assert_eq!(
+            actions_for(&demo),
+            vec![
+                TaskAction::GradleClean,
+                TaskAction::GradleDebug,
+                TaskAction::GradleRelease,
+                TaskAction::GradleInstallDebug,
+                TaskAction::GradleInstallDebugAndOpen,
+                TaskAction::GradleInstallRelease,
+                TaskAction::GradleInstallReleaseAndOpen,
+            ]
+        );
+
+        // Library 模块不可安装：「并打开」也一起隐藏
+        let library = Project {
+            modules: vec![Module {
+                name: ":lib".to_string(),
+                installable: false,
+            }],
+            module: Some(":lib".to_string()),
+            ..demo.clone()
+        };
+        let actions = actions_for(&library);
+        assert!(!actions.contains(&TaskAction::GradleInstallDebugAndOpen));
+        assert!(!actions.contains(&TaskAction::GradleInstallReleaseAndOpen));
+        assert!(!actions.contains(&TaskAction::GradleInstallDebug));
         std::fs::remove_dir_all(&root).ok();
     }
 

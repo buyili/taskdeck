@@ -209,8 +209,8 @@ pwsh -File scripts\pack.ps1 -SkipBuild
 ```powershell
 # 1. 先改 Cargo.toml 的 version，提交推送
 # 2. 打 tag 推上去，CI 自动构建并发布
-git tag v0.7.2
-git push origin v0.7.2
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 - tag 必须和 `Cargo.toml` 的版本一致，不一致时 workflow 会在第一步就失败，避免发出「版本号对不上」的包。
@@ -230,7 +230,8 @@ git push origin v0.7.2
 - 分组固定（`pin_root`）：按目录重算意味着识别规则一改，老条目就可能从「代理某个子工程」掉成「分组」，按钮组随之消失。所以添加/刷新时若判定为代理，会把这个子工程记进配置的 `pin_root`；之后即使规则变化或目录里多出别的工程，仍沿用它当构建根。`pin_root` 指向的子目录被删掉时自动作废、退回按目录重算
 - 多模块 Android：解析 settings.gradle 的 include，按 `com.android.application` 标记可安装模块，界面可切换目标模块
 - Android 安装设备：「安装」按钮下面一行「安装设备」下拉，点「刷新设备」按 `adb devices -l` 列出已连接设备（序列号 + 型号，未授权 / 离线也列出来并标状态）。选「自动（全部已连接设备）」时仍走 `gradlew :模块:installDebug`，交给 Gradle 装到所有设备；选中某一台后 Debug / Release 都改成 `adb -s <序列号> install -r -t <现有 APK>`，只装那一台（AGP 的 install 任务没有选设备的口子）。装的是已经编译出来的包：对应模式的 APK 还没生成时两枚安装按钮置灰，提示先编译或改回「自动」。选中的序列号按工程写进配置，设备拔掉后仍留着并标「未连接」，插上刷新即恢复
-- 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Release）、Flutter（获取依赖 / 清理 / 运行、重启，再按启用的平台追加 编译 APK / 编译 AAB / 编译 Web / 编译 Windows）、C#/.NET（清理 / 编译 Debug / 编译 Release / 运行 Debug 与 运行 Release，各带一枚自己的重启 / 发布 Release）、Rust（清理 / 编译 Debug / 编译 Release / 运行、重启），Library 模块与库工程自动隐藏安装、运行类按钮
+- Android 安装并打开：「安装 Debug 并打开 / 安装 Release 并打开」两枚按钮的安装部分与普通安装完全相同（命令、设备选择、缺 APK 置灰都一样），只在安装成功（退出码 0、未被中止）后追加一步启动应用。包名优先读 `<模块>\build\outputs\apk\<模式>\output-metadata.json` 的 `applicationId`（已含 debug 后缀与 flavor 后缀），缺了再用 SDK `build-tools` 的 `aapt2 dump packagename` / `aapt dump badging` 读已生成的 APK；设备按「安装设备」来——选了哪台就只开哪台，自动模式对 `adb devices -l` 里全部在线设备逐个打开；启动用 `cmd package resolve-activity --brief -a MAIN -c LAUNCHER <包名>` 拿 `包名/.Activity` 再 `am start -W -n`。过程与结果写进控制台和该任务的历史日志，全部设备没打开才把结果标失败；包名读不到只在日志里说明原因，不推翻安装成功
+- 按钮组：Android（清理 / 编译 Debug / 编译 Release / 安装 Debug / 安装 Debug 并打开 / 安装 Release / 安装 Release 并打开）、Flutter（获取依赖 / 清理 / 运行、重启，再按启用的平台追加 编译 APK / 编译 AAB / 编译 Web / 编译 Windows）、C#/.NET（清理 / 编译 Debug / 编译 Release / 运行 Debug 与 运行 Release，各带一枚自己的重启 / 发布 Release）、Rust（清理 / 编译 Debug / 编译 Release / 运行、重启），Library 模块与库工程自动隐藏安装、运行类按钮
 - 重启：带「运行」的工程在「运行」右侧多一枚「重启」，命令与运行完全相同、只是先停后跑——实例在跑时点它，用 `taskkill /T /F` 收掉整棵进程树，等退出事件收口后自动重新入队；没在跑时等于再跑一次。重新入队仍走正常排队与车道，不插队；历史里旧的一轮记「已中止（重启）」，新一轮是独立一条。手动「中止任务 / 全部中止」会清掉重启标记，不会自动再起一个；4 秒兜底仍收不到退出事件就取消重启并提示手动重跑（旧进程可能还占着 `target\` / `.dart_tool` / `bin\`）。Flutter、Rust、C#/.NET 都有，C# 的 Debug / Release 两档各一枚、只盯自己那一档；它是整进程重启，不是 `flutter run` 的 `R` 热重启，终端窗口里的按键照旧可用
 - Flutter 平台检测：按根目录的平台宿主目录（`android/`、`web/`、`windows/`、`ios/`、`macos/`、`linux/`）判断工程启用了哪些目标，纯目录判断、不跑 `flutter config`，所以探测不会弹控制台窗口。没有 `android/` 就不给 APK / AAB 按钮（像 `flutter\adb-tools` 这种只做桌面的工程，之前会白给两个必然失败的按钮），有 `web/` 才给「编译 Web」、有 `windows/` 才给「编译 Windows」。iOS / macOS / Linux 只作信息展示并注明需要在对应系统上构建；一个宿主目录都没有时只留依赖与清理，提示先跑 `flutter create .`。产物按钮同样按平台分派，并按 debug / release 拆：Android 那一档给 APK 一枚（`flutter build apk [--debug]` 的 `app-debug.apk` 与 `app-release.apk` 都落在 `build\app\outputs\flutter-apk` 一个目录里，拆两枚只会指向同一处，模式写进按钮文案）、AAB 两枚（`bundle\debug`、`bundle\release`）；`build\web` 一枚（web 两种模式同目录）；Windows 两枚（`build\windows\x64\runner\Debug` 给 `flutter run -d windows`，`…\runner\Release` 给 `flutter build windows`，旧版没有 `x64` 那层时两枚都自动退回平铺目录）
 - Flutter 运行目标：「运行」始终带 `-d`，按钮上直接写目标（`运行 · windows`），tooltip 是完整命令 `flutter run -d windows`。不带 `-d` 时设备多于一台，`flutter run` 会进交互式选择，而子进程的 stdin 是空的，那个提问会一直挂着。默认目标是 `windows`（唯一不依赖 adb、浏览器、模拟器的目标），其次 `chrome`；只有 `android/` 时留空、按钮置灰并提示先选目标。详情区的「运行目标」下拉列出静态目标与 `flutter devices --machine` 查到的真机 / 模拟器，选中值写进配置、重新识别后仍保留，平台目录被删掉的目标自动作废。「刷新设备」按需查询：后台子进程、不进队列、不占车道，15 秒超时杀进程退回静态目标，`isSupported:false` 的不列出；设置页可开「选中工程时自动查询设备」（默认关，每工程只自动查一次）。只有目标是 Android 设备时才要求 adb、才走设备车道，`-d windows` / `-d chrome` 可以和 Gradle install 并行

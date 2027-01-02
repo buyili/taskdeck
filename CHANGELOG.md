@@ -4,7 +4,11 @@ TaskDeck 各版本的变化。格式参照 [Keep a Changelog](https://keepachang
 
 版本号只在 `Cargo.toml` 里写一处；「未发布」里攒的条目，发版时整段挪到新版本标题下，再打 `v<版本>` tag 触发构建与发布。
 
-## [未发布]
+## [0.8.0] — 2027-01-02
+
+### 新增
+
+- Android 工程「安装」分组新增「安装 Debug 并打开 / 安装 Release 并打开」两枚按钮：安装命令、设备选择、缺 APK 置灰与普通安装一致，只在安装成功（退出码 0、未被中止）后自动启动应用——包名从 `output-metadata.json` 的 `applicationId` 读（缺了退回 SDK build-tools 的 `aapt2` / `aapt` 读 APK），选定设备只开那一台、自动模式对 `adb devices -l` 里全部在线设备逐个 `cmd package resolve-activity` 取入口再 `am start -W -n`，过程与结果写进控制台和该任务的历史日志。
 
 ### 变更
 
